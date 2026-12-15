@@ -21,6 +21,8 @@ Ordinary commands start the runtime as needed. Binary Ninja runs headlessly agai
 
 Use `bnk open PATH --list-views` to inspect view types and `--view NAME` to choose one. Saved databases retain that choice.
 
+`bnk runtime link` symlinks `~/binaryninja` and `~/.binaryninja` for direct Python or CMake use (`bnk runtime unlink` removes them); `bnk runtime sdk` prints the matching `binaryninja-api` path.
+
 ## Plugins
 
 ```sh

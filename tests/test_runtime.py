@@ -17,7 +17,7 @@ from typer.testing import CliRunner
 
 from bnk.cli import app
 from bnk.client import BnkError
-from bnk.runtime.install import RUNTIME_FORMAT, activate, install, unpack
+from bnk.runtime.install import RUNTIME_FORMAT, activate, install, link, unlink, unpack
 from bnk.runtime.plugins import PluginSpec, plugin_spec
 from bnk.runtime.native import library_path, load_manifest
 from bnk.runtime.process import stop
@@ -350,6 +350,31 @@ class RuntimeTests(unittest.TestCase):
             activate(staged, self.runtime, self.root / "state")
         self.assertEqual((previous / "original").read_text(), "keep")
         self.assertTrue(staged.exists())
+
+    def test_link_and_unlink_respect_existing_paths(self):
+        (self.runtime / "binaryninja").mkdir(parents=True)
+        (self.runtime / "plugins").mkdir()
+        (self.runtime / "python").mkdir()
+        (self.runtime / "runtime.json").write_text(json.dumps({"format": RUNTIME_FORMAT, "python": "313"}))
+        home = self.root / "home"
+        home.mkdir()
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            # Existing non-bnk directory blocks linking cleanly without partial symlinks.
+            (home / ".binaryninja").mkdir()
+            with self.assertRaisesRegex(BnkError, "already exists"):
+                link()
+            self.assertFalse((home / "binaryninja").exists())
+
+            (home / ".binaryninja").rmdir()
+            link()
+            link()  # idempotent
+            self.assertEqual((home / "binaryninja").resolve(), (self.runtime / "binaryninja").resolve())
+            self.assertEqual((home / ".binaryninja").resolve(), (self.root / "state/bnk/profile").resolve())
+
+            removed = unlink()
+            self.assertEqual(len(removed), 2)
+            self.assertFalse((home / "binaryninja").is_symlink())
+            self.assertFalse((home / ".binaryninja").is_symlink())
 
 
 if __name__ == "__main__":

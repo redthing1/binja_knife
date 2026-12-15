@@ -80,7 +80,7 @@ def _checkout(repo: str, ref: str, destination: Path) -> str:
     return commit
 
 
-def _sdk(runtime: Path) -> tuple[Path, str]:
+def ensure_sdk(runtime: Path) -> tuple[Path, str]:
     revision = (runtime / "binaryninja/api_REVISION.txt").read_text().splitlines()[-1].strip()
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("invalid Binary Ninja API revision")
@@ -149,7 +149,7 @@ def _build_cargo(install: Path, sdk: Path, checkout: Path, work: Path) -> list[P
 
 
 def _build_native(runtime: Path, checkout: Path, work: Path, method: str) -> dict:
-    sdk, revision = _sdk(runtime)
+    sdk, revision = ensure_sdk(runtime)
     build = _build_cargo if method == "cargo" else _build_cmake
     artifacts = []
     for path in build(runtime / "binaryninja", sdk, checkout, work):

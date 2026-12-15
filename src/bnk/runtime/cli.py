@@ -102,6 +102,42 @@ def pack(
         _fail(error)
 
 
+@app.command()
+def link() -> None:
+    """Symlink ~/binaryninja and ~/.binaryninja to the local runtime."""
+    from bnk.runtime.install import link as link_runtime
+    try:
+        for link_path, target in link_runtime():
+            typer.echo(f"{link_path} -> {target}")
+    except (BnkError, OSError, ValueError) as error:
+        _fail(error)
+
+
+@app.command()
+def unlink() -> None:
+    """Remove ~/binaryninja and ~/.binaryninja symlinks pointing to the local runtime."""
+    from bnk.runtime.install import unlink as unlink_runtime
+    try:
+        removed = unlink_runtime()
+        if not removed:
+            typer.echo("No runtime links to remove.")
+            return
+        for link_path in removed:
+            typer.echo(f"Removed {link_path}")
+    except (BnkError, OSError) as error:
+        _fail(error)
+
+
+@app.command()
+def sdk() -> None:
+    """Ensure the matching binaryninja-api checkout exists and print its path."""
+    from bnk.runtime.install import sdk as ensure_runtime_sdk
+    try:
+        typer.echo(ensure_runtime_sdk())
+    except (BnkError, OSError, ValueError) as error:
+        _fail(error)
+
+
 @plugins_app.callback()
 def plugins(context: typer.Context) -> None:
     """Show desired sources, installed versions, and current load state."""

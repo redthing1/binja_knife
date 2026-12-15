@@ -17,8 +17,8 @@ from bnk.client import BnkError, request
 from bnk.endpoint import Endpoint
 from bnk.runtime.native import DEFAULTS, check_platform, install_libraries, library_path
 from bnk.runtime.paths import data_dir, runtime_dir, state_dir
-from bnk.runtime.process import lock, start, stop, supervisor_pid
-from bnk.runtime.plugins import PluginSpec, dependencies, prepare, provision, run, validate_plugins
+from bnk.runtime.process import lock, prepare_profile, start, stop, supervisor_pid
+from bnk.runtime.plugins import PluginSpec, dependencies, ensure_sdk, prepare, provision, run, validate_plugins
 
 
 RUNTIME_FORMAT = 3
@@ -271,3 +271,60 @@ def pack(destination: Path) -> None:
                 os.link(temporary, destination)
             finally:
                 temporary.unlink(missing_ok=True)
+
+
+def _standard_links(runtime: Path, state: Path) -> list[tuple[Path, Path]]:
+    home = Path.home()
+    return [
+        (home / "binaryninja", runtime / "binaryninja"),
+        (home / ".binaryninja", state / "profile"),
+    ]
+
+
+def _points_to(link_path: Path, target: Path) -> bool:
+    if not link_path.is_symlink():
+        return False
+    raw = Path(os.readlink(link_path))
+    if raw == target:
+        return True
+    try:
+        return link_path.resolve() == target.resolve()
+    except OSError:
+        return False
+
+
+def link() -> list[tuple[Path, Path]]:
+    """Symlink ~/binaryninja and ~/.binaryninja to the managed runtime."""
+    runtime, state = runtime_dir(), state_dir()
+    if not (runtime / "runtime.json").is_file():
+        raise BnkError("no local runtime; use bnk runtime install ARCHIVE", kind="runtime")
+    pairs = _standard_links(runtime, state)
+    for link_path, target in pairs:
+        if _points_to(link_path, target):
+            continue
+        if link_path.is_symlink() or link_path.exists():
+            raise BnkError(f"{link_path} already exists; move or remove it first", kind="runtime")
+    prepare_profile(runtime, state)
+    for link_path, target in pairs:
+        if not link_path.is_symlink():
+            link_path.symlink_to(target, target_is_directory=True)
+    return pairs
+
+
+def unlink() -> list[Path]:
+    """Remove ~/binaryninja and ~/.binaryninja symlinks owned by this runtime."""
+    removed = []
+    for link_path, target in _standard_links(runtime_dir(), state_dir()):
+        if _points_to(link_path, target):
+            link_path.unlink()
+            removed.append(link_path)
+    return removed
+
+
+def sdk() -> Path:
+    """Ensure the matching binaryninja-api checkout exists and return its path."""
+    runtime = runtime_dir()
+    if not (runtime / "runtime.json").is_file():
+        raise BnkError("no local runtime; use bnk runtime install ARCHIVE", kind="runtime")
+    path, _ = ensure_sdk(runtime)
+    return path
