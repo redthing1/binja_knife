@@ -122,7 +122,8 @@ def stop(state: Path | None = None) -> bool:
     raise BnkError(f"runtime is still stopping; see {state / 'runtime.log'}", kind="runtime")
 
 
-def environment(runtime: Path, state: Path, port: int, wayland: HeadlessWaylandServer) -> dict[str, str]:
+def prepare_profile(runtime: Path, state: Path, *, port: int = PORT) -> tuple[Path, dict]:
+    """Ensure the runtime profile directory, symlinks, and settings are up to date."""
     profile = state / "profile"
     profile.mkdir(parents=True, exist_ok=True, mode=0o700)
     metadata = json.loads((runtime / "runtime.json").read_text())
@@ -133,15 +134,24 @@ def environment(runtime: Path, state: Path, port: int, wayland: HeadlessWaylandS
             link.unlink()
         if not link.exists():
             link.symlink_to(target, target_is_directory=True)
+    license_link = profile / "license.dat"
+    if license_link.is_symlink():
+        license_link.unlink()
+    license_file = runtime / "binaryninja/license.dat"
+    if license_file.is_file() and not license_link.exists():
+        license_link.symlink_to(license_file)
     settings = {
         "ui.log.minLevel": "DebugLog", "knife_server.autostart": True,
         "knife_server.host": "127.0.0.1", "knife_server.port": port,
         "network.enableReleaseNotes": False, "network.enableUpdateChannelList": False,
         "network.enableUpdates": False,
-        "python.interpreter": str(runtime / metadata["python_library"]),
-        "python.binaryOverride": str(runtime / metadata["python_binary"]),
     }
     (profile / "settings.json").write_text(json.dumps(settings))
+    return profile, metadata
+
+
+def environment(runtime: Path, state: Path, port: int, wayland: HeadlessWaylandServer) -> dict[str, str]:
+    profile, _ = prepare_profile(runtime, state, port=port)
     env = os.environ.copy()
     for name in ("DISPLAY", "PYTHONHOME", "PYTHONPATH", "QT_QPA_PLATFORM_PLUGIN_PATH",
                  "BN_DISABLE_USER_PLUGINS", "BN_DISABLE_USER_SETTINGS"):
@@ -155,12 +165,7 @@ def environment(runtime: Path, state: Path, port: int, wayland: HeadlessWaylandS
         "QT_PLUGIN_PATH": str(runtime / "binaryninja/qt"),
         "XDG_RUNTIME_DIR": str(wayland.runtime_dir),
         "WAYLAND_DISPLAY": wayland.display_name,
-        "PYTHONHOME": str((runtime / metadata["python_binary"]).parent.parent),
     })
-    # Respect caller-provided licensing; otherwise use the supplied archive's license.
-    license_file = runtime / "binaryninja/license.dat"
-    if license_file.is_file() and "BN_LICENSE" not in env:
-        env["BN_LICENSE"] = license_file.read_text().strip()
     return env
 
 

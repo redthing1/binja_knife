@@ -31,7 +31,7 @@ class Controller:
         self._register_commands()
 
     def autostart(self) -> None:
-        if bn.Settings().get_bool(AUTOSTART):
+        if bn.core_ui_enabled() and bn.Settings().get_bool(AUTOSTART):
             self.start()
 
     def plugin_status(self, session_name, args):
