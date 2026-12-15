@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import os
 import platform
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -16,11 +16,9 @@ from bnk.client import BnkError
 from bnk.runtime.paths import cache_dir
 
 DEFAULTS = Path(__file__).with_name("defaults")
-LIBRARIES = DEFAULTS / "libraries"
-MANIFEST_NAME = "libraries.json"
+MANIFEST_PATH = DEFAULTS / "libraries.json"
 
 MACHINE_ALIASES = {"amd64": "x86_64", "arm64": "aarch64"}
-TRIPLETS = {"x86_64": "x86_64-linux-gnu", "aarch64": "aarch64-linux-gnu"}
 
 
 def machine() -> str:
@@ -30,16 +28,17 @@ def machine() -> str:
 
 
 def load_manifest(name: str | None = None) -> tuple[Path, dict]:
-    """Return the native library manifest for an architecture and its data."""
+    """Return the native library manifest path and architecture entry."""
     architecture = name or machine()
-    path = LIBRARIES / f"{architecture}.json"
-    if not path.is_file():
-        supported = ", ".join(sorted(item.stem for item in LIBRARIES.glob("*.json")))
+    data = json.loads(MANIFEST_PATH.read_text())
+    architectures = data.get("architectures", {})
+    if architecture not in architectures:
+        supported = ", ".join(sorted(architectures))
         raise BnkError(
             f"unsupported architecture {architecture}; supported: {supported or 'none'}",
             kind="runtime",
         )
-    return path, json.loads(path.read_text())
+    return MANIFEST_PATH, architectures[architecture]
 
 
 def check_platform() -> None:
@@ -54,77 +53,76 @@ def check_platform() -> None:
         )
 
 
-def extract_deb(content: bytes, destination: Path) -> None:
-    """Read the data tarball from a Debian ar archive; never run package scripts."""
-    if not content.startswith(b"!<arch>\n"):
-        raise ValueError("invalid Debian package")
-    offset = 8
-    while offset + 60 <= len(content):
-        header = content[offset:offset + 60]
-        size = int(header[48:58])
-        name = header[:16].decode().strip().rstrip("/")
-        payload = content[offset + 60:offset + 60 + size]
-        if name.startswith("data.tar"):
-            if name.endswith(".zst"):
-                payload = subprocess.run(["zstd", "-dc"], input=payload, stdout=subprocess.PIPE,
-                                         stderr=subprocess.PIPE, check=True).stdout
-            with tarfile.open(fileobj=io.BytesIO(payload)) as archive:
-                for member in archive:
-                    # Debian packages sometimes use absolute links within their root.
-                    if member.issym() and member.linkname.startswith("/"):
-                        target = destination / member.linkname.lstrip("/")
-                        parent = (destination / member.name).parent
-                        member.linkname = os.path.relpath(target, parent)
-                    archive.extract(member, destination, filter="data")
-            return
-        offset += 60 + size + size % 2
-    raise ValueError("Debian package has no data archive")
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _extract_tar_zst(source: Path, destination: Path) -> None:
+    if not shutil.which("zstd"):
+        raise BnkError("zstd is needed to extract native runtime libraries", kind="runtime")
+    with subprocess.Popen(
+        ["zstd", "-dc", "--", str(source)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ) as child:
+        try:
+            with tarfile.open(fileobj=child.stdout, mode="r|") as archive:
+                archive.extractall(destination, filter="data")
+        except BaseException:
+            child.terminate()
+            raise
+        finally:
+            assert child.stdout is not None
+            child.stdout.close()
+        if child.wait():
+            raise ValueError("could not decompress native library bundle")
+
+
+def _fetch_bundle(manifest: dict, report: Callable[[str], None]) -> Path:
+    override = os.environ.get("BNK_NATIVE_LIBS")
+    if override:
+        path = Path(override).expanduser().resolve()
+        if not path.is_file():
+            raise BnkError(f"native library bundle not found: {path}", kind="runtime")
+        return path
+
+    cache = cache_dir() / "native"
+    cache.mkdir(parents=True, exist_ok=True)
+    cached = cache / f"{manifest['sha256']}.tar.zst"
+    if cached.is_file() and _sha256_file(cached) == manifest["sha256"]:
+        return cached
+
+    report(f"Downloading native runtime libraries for {manifest['platform']}")
+    req = urllib.request.Request(manifest["url"], headers={"User-Agent": "bnk"})
+    with tempfile.NamedTemporaryFile(dir=cache, prefix=".native-", delete=False) as tmp:
+        temporary = Path(tmp.name)
+        try:
+            with urllib.request.urlopen(req, timeout=120) as response:
+                shutil.copyfileobj(response, tmp)
+            tmp.flush()
+            if _sha256_file(temporary) != manifest["sha256"]:
+                raise ValueError(f"checksum mismatch for {manifest['platform']} native library bundle")
+            temporary.replace(cached)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    return cached
 
 
 def install_libraries(destination: Path, report: Callable[[str], None]) -> None:
-    manifest_path, manifest = load_manifest()
-    cache = cache_dir() / "packages"
-    cache.mkdir(parents=True, exist_ok=True)
-    destination.mkdir(parents=True)
+    _, manifest = load_manifest()
     report(f"Preparing native runtime libraries for {manifest['platform']}")
-    for package in manifest["packages"]:
-        cached = cache / package["sha256"]
-        content = cached.read_bytes() if cached.exists() else b""
-        if hashlib.sha256(content).hexdigest() != package["sha256"]:
-            with urllib.request.urlopen(package["url"], timeout=120) as response:
-                content = response.read()
-            if hashlib.sha256(content).hexdigest() != package["sha256"]:
-                raise ValueError(f"checksum mismatch for {package['name']}")
-            cached.write_bytes(content)
-        extract_deb(content, destination)
-    _relocate_xvfb(destination)
-    shutil.copy2(manifest_path, destination / MANIFEST_NAME)
-
-
-def _relocate_xvfb(destination: Path) -> None:
-    # Xvfb's compiled xkbcomp directory has no command-line override. Make the
-    # locked binary use its working directory (native/usr/bin) instead of /usr/bin.
-    # Keep ELF offsets unchanged; fail closed if a package update changes the layout.
-    xvfb = destination / "usr/bin/Xvfb"
-    content = xvfb.read_bytes()
-    old = b"\0/usr/bin\0"
-    if content.count(old) != 1:
-        raise ValueError("unexpected Xvfb layout: cannot relocate xkbcomp")
-    xvfb.write_bytes(content.replace(old, b"\0.\0".ljust(len(old), b"\0")))
+    bundle = _fetch_bundle(manifest, report)
+    destination.mkdir(parents=True)
+    _extract_tar_zst(bundle, destination)
+    if not (destination / "lib").is_dir():
+        raise ValueError("native library bundle is missing lib/")
 
 
 def library_path(runtime: Path) -> str:
     """Return the library search path for an installed or staged runtime."""
-    triplet = _triplet(runtime)
-    return ":".join(str(path) for path in (
-        runtime / "binaryninja", runtime / "native/usr/lib" / triplet,
-        runtime / "native/lib" / triplet,
-    ))
-
-
-def _triplet(runtime: Path) -> str:
-    try:
-        return json.loads((runtime / "native" / MANIFEST_NAME).read_text())["triplet"]
-    except (OSError, ValueError, KeyError):
-        # Bundles prepared before manifests recorded a triplet use the host.
-        return TRIPLETS.get(machine(), "")
+    return f"{runtime / 'binaryninja'}:{runtime / 'native/lib'}"

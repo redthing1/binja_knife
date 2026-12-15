@@ -59,8 +59,8 @@ def main():
             loaders = {"x86_64": "ld-linux-x86-64.so.2", "aarch64": "ld-linux-aarch64.so.1"}
             libc = {"libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1",
                     "libresolv.so.2", "libutil.so.1", loaders[machine()]}
-            for executable in ("binaryninja/binaryninja", "binaryninja/qt/platforms/libqxcb.so",
-                               "native/usr/bin/Xvfb", "native/usr/bin/xkbcomp"):
+            for executable in ("binaryninja/binaryninja", "binaryninja/qt/platforms/libqwayland.so",
+                               "binaryninja/qt/tls/libqopensslbackend.so"):
                 result = subprocess.run(["ldd", "-r", str(runtime / executable)], capture_output=True, text=True,
                                         env={**env, "LD_LIBRARY_PATH": library_path(runtime)}, check=True)
                 assert "not found" not in result.stdout, result.stdout
@@ -160,9 +160,9 @@ def main():
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                 results = list(pool.map(lambda _: cli("status"), range(8)))
             assert all("binary ninja" in result.stdout for result in results)
-            assert len(children(supervisor())) == 2
+            assert len(children(supervisor())) == 1
 
-            for executable in ("binaryninja", "Xvfb"):
+            for executable in ("binaryninja",):
                 print(f"Checking recovery after killing {executable}", flush=True)
                 pid = supervisor()
                 owned = children(pid)

@@ -17,7 +17,7 @@ bnk runtime logs
 bnk runtime stop
 ```
 
-Ordinary commands start the runtime as needed. Binary Ninja runs under Xvfb and restarts after crashes. Save before stopping; shutdown discards in-memory sessions. Stop the runtime before reinstalling.
+Ordinary commands start the runtime as needed. Binary Ninja runs headlessly against an embedded Wayland server and restarts after crashes. Save before stopping; shutdown discards in-memory sessions. Stop the runtime before reinstalling.
 
 Use `bnk open PATH --list-views` to inspect view types and `--view NAME` to choose one. Saved databases retain that choice.
 
@@ -68,7 +68,7 @@ Bundles install offline on compatible systems of the same architecture. They inc
 | --- | --- | --- |
 | `~/.local/share/bnk/runtime` | Application and plugins | `XDG_DATA_HOME` |
 | `~/.local/state/bnk` | Profile, logs, process state | `XDG_STATE_HOME` |
-| `~/.cache/bnk` | Native packages and SDKs | `XDG_CACHE_HOME` |
+| `~/.cache/bnk` | Native library bundles and SDKs | `XDG_CACHE_HOME` |
 
 ## Existing installations
 

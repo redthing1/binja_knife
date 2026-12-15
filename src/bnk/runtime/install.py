@@ -21,6 +21,9 @@ from bnk.runtime.process import lock, start, stop, supervisor_pid
 from bnk.runtime.plugins import PluginSpec, dependencies, prepare, provision, run, validate_plugins
 
 
+RUNTIME_FORMAT = 3
+
+
 def unpack(source: Path, destination: Path) -> None:
     if zipfile.is_zipfile(source):
         with zipfile.ZipFile(source) as archive:
@@ -116,7 +119,7 @@ def install(source: Path, *, plugins: Path | None = None, license_file: Path | N
                     raise ValueError("--plugins applies to original Binja archives, not prepared bundles")
                 prepared.rename(staged)
                 metadata = json.loads((staged / "runtime.json").read_text())
-                if metadata.get("format") != 2:
+                if metadata.get("format") != RUNTIME_FORMAT:
                     raise ValueError("unsupported runtime bundle format")
             else:
                 bn_root = next((p for p in roots if (p / "binaryninja").is_file()), None)
@@ -129,7 +132,7 @@ def install(source: Path, *, plugins: Path | None = None, license_file: Path | N
                 bn_root.rename(staged / "binaryninja")
                 install_libraries(staged / "native", report)
                 python, library, version = _prepare_python(staged)
-                metadata = {"format": 2, "python": version,
+                metadata = {"format": RUNTIME_FORMAT, "python": version,
                             "python_binary": str(python.relative_to(staged)),
                             "python_library": str(library.relative_to(staged)), "plugins": []}
                 (staged / "runtime.json").write_text(json.dumps(metadata, indent=2) + "\n")
@@ -190,7 +193,7 @@ def change_plugins(*, spec: PluginSpec | None = None, name: str | None = None, r
     runtime, state = runtime_dir(), state_dir()
     with lock(state):
         metadata = json.loads((runtime / "runtime.json").read_text())
-        if metadata.get("format") != 2:
+        if metadata.get("format") != RUNTIME_FORMAT:
             raise ValueError("unsupported runtime format")
         receipts = metadata["plugins"]
         for item in receipts:

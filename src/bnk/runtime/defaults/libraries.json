@@ -1,0 +1,17 @@
+{
+  "release": "native-libs-v1",
+  "architectures": {
+    "x86_64": {
+      "platform": "linux-x86_64",
+      "glibc": "2.39",
+      "url": "https://github.com/redthing1/binja_knife/releases/download/native-libs-v1/bnk-native-linux-x86_64.tar.zst",
+      "sha256": "f7733b8705f1fc815b3dfdb17ec4c4587941304e5f19fd60c1c458b66a4d227b"
+    },
+    "aarch64": {
+      "platform": "linux-aarch64",
+      "glibc": "2.39",
+      "url": "https://github.com/redthing1/binja_knife/releases/download/native-libs-v1/bnk-native-linux-aarch64.tar.zst",
+      "sha256": "bdb74e3a18cb4406591822ca147e87ca24b9946c2e7b833c3c8841c0b64854f4"
+    }
+  }
+}

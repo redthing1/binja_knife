@@ -3,19 +3,18 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import select
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
-from xml.sax.saxutils import escape
 
 from bnk.client import BnkError, request
 from bnk.endpoint import Endpoint
 from bnk.protocol import API_VERSION
 from bnk.runtime.native import library_path
 from bnk.runtime.paths import runtime_dir, state_dir
+from bnk.runtime.wayland import HeadlessWaylandServer
 
 PORT = 18812
 
@@ -123,7 +122,7 @@ def stop(state: Path | None = None) -> bool:
     raise BnkError(f"runtime is still stopping; see {state / 'runtime.log'}", kind="runtime")
 
 
-def environment(runtime: Path, state: Path, port: int) -> dict[str, str]:
+def environment(runtime: Path, state: Path, port: int, wayland: HeadlessWaylandServer) -> dict[str, str]:
     profile = state / "profile"
     profile.mkdir(parents=True, exist_ok=True, mode=0o700)
     metadata = json.loads((runtime / "runtime.json").read_text())
@@ -144,28 +143,24 @@ def environment(runtime: Path, state: Path, port: int) -> dict[str, str]:
     }
     (profile / "settings.json").write_text(json.dumps(settings))
     env = os.environ.copy()
+    for name in ("DISPLAY", "PYTHONHOME", "PYTHONPATH", "QT_QPA_PLATFORM_PLUGIN_PATH",
+                 "BN_DISABLE_USER_PLUGINS", "BN_DISABLE_USER_SETTINGS"):
+        env.pop(name, None)
     env.update({
-        "BN_USER_DIRECTORY": str(profile), "BN_QSETTINGS_POSTFIX": "-knife-runtime",
-        "LD_LIBRARY_PATH": library_path(runtime), "QT_QPA_PLATFORM": "xcb",
-        "QT_XCB_GL_INTEGRATION": "none",
+        "BN_USER_DIRECTORY": str(profile),
+        "BN_QSETTINGS_POSTFIX": "-knife-runtime",
+        "LD_LIBRARY_PATH": library_path(runtime),
+        "QT_QPA_PLATFORM": "wayland",
+        "QT_WAYLAND_CLIENT_BUFFER_INTEGRATION": "shm",
         "QT_PLUGIN_PATH": str(runtime / "binaryninja/qt"),
-        "XKB_CONFIG_ROOT": str(runtime / "native/usr/share/X11/xkb"),
-        "XLOCALEDIR": str(runtime / "native/usr/share/X11/locale"),
-        "FONTCONFIG_FILE": str(state / "fonts.conf"),
+        "XDG_RUNTIME_DIR": str(wayland.runtime_dir),
+        "WAYLAND_DISPLAY": wayland.display_name,
+        "PYTHONHOME": str((runtime / metadata["python_binary"]).parent.parent),
     })
     # Respect caller-provided licensing; otherwise use the supplied archive's license.
     license_file = runtime / "binaryninja/license.dat"
     if license_file.is_file() and "BN_LICENSE" not in env:
         env["BN_LICENSE"] = license_file.read_text().strip()
-    for name in ("PYTHONHOME", "PYTHONPATH", "QT_QPA_PLATFORM_PLUGIN_PATH",
-                 "BN_DISABLE_USER_PLUGINS", "BN_DISABLE_USER_SETTINGS"):
-        env.pop(name, None)
-    env["PYTHONHOME"] = str((runtime / metadata["python_binary"]).parent.parent)
-    (state / "fonts.conf").write_text(
-        "<?xml version='1.0'?><!DOCTYPE fontconfig SYSTEM 'urn:fontconfig:fonts.dtd'>"
-        f"<fontconfig><dir>{escape(str(runtime / 'native/usr/share/fonts'))}</dir>"
-        f"<cachedir>{escape(str(state / 'font-cache'))}</cachedir></fontconfig>"
-    )
     return env
 
 
@@ -180,36 +175,6 @@ def _terminate(child: subprocess.Popen | None) -> None:
     except subprocess.TimeoutExpired:
         os.killpg(child.pid, signal.SIGKILL)
         child.wait()
-
-
-def _start_display(runtime: Path, env: dict[str, str]) -> tuple[subprocess.Popen, str]:
-    read_fd, write_fd = os.pipe()
-    child = None
-    try:
-        # -noreset prevents Xvfb from resetting and rewriting the display number
-        # after its last client disconnects; by then the -displayfd read end is gone.
-        child = subprocess.Popen(
-            [str(runtime / "native/usr/bin/Xvfb"), "-displayfd", str(write_fd),
-             "-screen", "0", "1024x768x24", "-ac", "-nolisten", "tcp", "-noreset",
-             "-xkbdir", str(runtime / "native/usr/share/X11/xkb")],
-            cwd=runtime / "native/usr/bin", env=env,
-            pass_fds=(write_fd,), start_new_session=True,
-        )
-        os.close(write_fd)
-        write_fd = -1
-        if not select.select([read_fd], [], [], 10)[0]:
-            raise RuntimeError("Xvfb did not allocate a display")
-        display = os.read(read_fd, 32).decode().strip()
-        if not display.isdecimal():
-            raise RuntimeError(f"Xvfb exited before allocating a display (exit {child.poll()})")
-        return child, display
-    except BaseException:
-        _terminate(child)
-        raise
-    finally:
-        os.close(read_fd)
-        if write_fd != -1:
-            os.close(write_fd)
 
 
 def supervise(runtime: Path, state: Path, port: int) -> None:
@@ -233,39 +198,36 @@ def supervise(runtime: Path, state: Path, port: int) -> None:
         signal.signal(signal.SIGINT, on_signal)
         attempts = 0
         try:
-            env = environment(runtime, state, port)
-            while not stopping:
-                xvfb = bn = None
-                started = time.monotonic()
-                try:
-                    xvfb, display = _start_display(runtime, env)
-                    if stopping:
+            with HeadlessWaylandServer() as wayland:
+                env = environment(runtime, state, port, wayland)
+                while not stopping:
+                    bn = None
+                    started = time.monotonic()
+                    try:
+                        print("Starting Binary Ninja (headless Wayland)", flush=True)
+                        bn = subprocess.Popen(
+                            [str(runtime / "binaryninja/binaryninja"), "--debug", "-e"],
+                            env=env, cwd=runtime / "binaryninja",
+                            start_new_session=True,
+                        )
+                        while not stopping and bn.poll() is None:
+                            time.sleep(0.1)
+                        if stopping or bn.poll() == 0:
+                            break
+                        print(f"Runtime exited (Binja={bn.poll()})", flush=True)
+                    except Exception as error:
+                        print(f"Runtime failed: {error}", flush=True)
+                    finally:
+                        _terminate(bn)
+                    attempts = 0 if time.monotonic() - started > 60 else attempts + 1
+                    if attempts >= 5:
+                        print("Runtime stopped after five startup failures", flush=True)
                         break
-                    print(f"Starting Binary Ninja on :{display}", flush=True)
-                    bn = subprocess.Popen(
-                        [str(runtime / "binaryninja/binaryninja"), "--debug", "-e"],
-                        env={**env, "DISPLAY": f":{display}"}, cwd=runtime / "binaryninja",
-                        start_new_session=True,
-                    )
-                    while not stopping and bn.poll() is None and xvfb.poll() is None:
+                    delay = min(2 ** attempts, 30)
+                    print(f"Restarting in {delay}s; in-memory sessions were lost", flush=True)
+                    until = time.monotonic() + delay
+                    while not stopping and time.monotonic() < until:
                         time.sleep(0.1)
-                    if stopping or bn.poll() == 0:
-                        break
-                    print(f"Runtime exited (Binja={bn.poll()}, Xvfb={xvfb.poll()})", flush=True)
-                except Exception as error:
-                    print(f"Runtime failed: {error}", flush=True)
-                finally:
-                    _terminate(bn)
-                    _terminate(xvfb)
-                attempts = 0 if time.monotonic() - started > 60 else attempts + 1
-                if attempts >= 5:
-                    print("Runtime stopped after five startup failures", flush=True)
-                    break
-                delay = min(2 ** attempts, 30)
-                print(f"Restarting in {delay}s; in-memory sessions were lost", flush=True)
-                until = time.monotonic() + delay
-                while not stopping and time.monotonic() < until:
-                    time.sleep(0.1)
         finally:
             (state / "process.json").unlink(missing_ok=True)
 

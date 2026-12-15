@@ -3,7 +3,9 @@ from __future__ import annotations
 import io
 import json
 import os
+import socket
 import stat
+import struct
 import tarfile
 import tempfile
 import unittest
@@ -15,10 +17,11 @@ from typer.testing import CliRunner
 
 from bnk.cli import app
 from bnk.client import BnkError
-from bnk.runtime.install import activate, install, unpack
+from bnk.runtime.install import RUNTIME_FORMAT, activate, install, unpack
 from bnk.runtime.plugins import PluginSpec, plugin_spec
 from bnk.runtime.native import library_path, load_manifest
 from bnk.runtime.process import stop
+from bnk.runtime.wayland import HeadlessWaylandServer
 
 
 class RuntimeTests(unittest.TestCase):
@@ -34,7 +37,7 @@ class RuntimeTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
         self.runtime = self.root / "data/bnk/runtime"
         self.runtime.mkdir(parents=True)
-        (self.runtime / "runtime.json").write_text('{"format": 2}')
+        (self.runtime / "runtime.json").write_text(json.dumps({"format": RUNTIME_FORMAT}))
         self.runner = CliRunner()
 
     def test_default_connection_starts_once_before_retry(self):
@@ -153,10 +156,11 @@ class RuntimeTests(unittest.TestCase):
         for name in ("x86_64", "aarch64"):
             with self.subTest(name=name):
                 path, manifest = load_manifest(name)
-                self.assertEqual(path.name, f"{name}.json")
-                self.assertEqual(manifest["triplet"], f"{name}-linux-gnu")
+                self.assertEqual(path.name, "libraries.json")
                 self.assertEqual(manifest["platform"], f"linux-{name}")
-                self.assertGreater(len(manifest["packages"]), 0)
+                self.assertEqual(manifest["glibc"], "2.39")
+                self.assertTrue(manifest["url"].endswith(f"bnk-native-linux-{name}.tar.zst"))
+                self.assertEqual(len(manifest["sha256"]), 64)
 
     def test_unknown_architecture_is_rejected_clearly(self):
         with self.assertRaises(BnkError) as error:
@@ -164,29 +168,66 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn("unsupported architecture riscv64", str(error.exception))
         self.assertIn("aarch64", str(error.exception))
 
-    def test_library_path_follows_the_installed_manifest(self):
-        native = self.runtime / "native"
-        native.mkdir()
-        (native / "libraries.json").write_text(json.dumps({"triplet": "aarch64-linux-gnu"}))
+    def test_library_path_uses_flat_native_lib_dir(self):
         self.assertEqual(
             library_path(self.runtime).split(":"),
             [
                 str(self.runtime / "binaryninja"),
-                str(native / "usr/lib/aarch64-linux-gnu"),
-                str(native / "lib/aarch64-linux-gnu"),
+                str(self.runtime / "native/lib"),
             ],
         )
 
-    def test_library_path_uses_host_triplet_for_old_bundles(self):
-        with patch("bnk.runtime.native.machine", return_value="aarch64"):
-            self.assertEqual(
-                library_path(self.runtime).split(":"),
-                [
-                    str(self.runtime / "binaryninja"),
-                    str(self.runtime / "native/usr/lib/aarch64-linux-gnu"),
-                    str(self.runtime / "native/lib/aarch64-linux-gnu"),
-                ],
-            )
+    def test_headless_wayland_server_handles_sync_and_xdg_configure(self):
+        def pack_msg(obj_id: int, op: int, payload: bytes = b"") -> bytes:
+            return struct.pack("<II", obj_id, ((8 + len(payload)) << 16) | op) + payload
+
+        def read_until(sock: socket.socket, pred) -> list[tuple[int, int, bytes]]:
+            sock.settimeout(2.0)
+            buf = bytearray()
+            out: list[tuple[int, int, bytes]] = []
+            while not pred(out):
+                chunk = sock.recv(65536)
+                self.assertTrue(chunk, "Wayland server closed connection early")
+                buf.extend(chunk)
+                while len(buf) >= 8:
+                    oid, size_op = struct.unpack_from("<II", buf, 0)
+                    size = size_op >> 16
+                    if len(buf) < size:
+                        break
+                    out.append((oid, size_op & 0xFFFF, bytes(buf[8:size])))
+                    del buf[:size]
+            return out
+
+        with HeadlessWaylandServer() as server:
+            self.assertTrue(server.socket_path.is_socket())
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.connect(str(server.socket_path))
+                # wl_display.get_registry(2) + wl_display.sync(3)
+                client.sendall(pack_msg(1, 1, struct.pack("<I", 2)) + pack_msg(1, 0, struct.pack("<I", 3)))
+                msgs = read_until(
+                    client,
+                    lambda ms: any(oid == 1 and op == 1 and payload == struct.pack("<I", 3) for oid, op, payload in ms),
+                )
+                self.assertTrue(any(oid == 2 and op == 0 for oid, op, _ in msgs))
+                self.assertTrue(any(oid == 3 and op == 0 for oid, op, _ in msgs))
+
+                # Bind wl_compositor(4), xdg_wm_base(5), create_surface(6), get_xdg_surface(7), get_toplevel(8), commit
+                def bind(reg: int, name: int, iface: str, ver: int, new_id: int) -> bytes:
+                    raw = iface.encode() + b"\x00"
+                    raw += b"\x00" * ((-len(raw)) % 4)
+                    return pack_msg(reg, 0, struct.pack("<II", name, len(iface) + 1) + raw + struct.pack("<II", ver, new_id))
+
+                client.sendall(
+                    bind(2, 1, "wl_compositor", 4, 4)
+                    + bind(2, 4, "xdg_wm_base", 2, 5)
+                    + pack_msg(4, 0, struct.pack("<I", 6))        # wl_compositor.create_surface(6)
+                    + pack_msg(5, 2, struct.pack("<II", 7, 6))    # xdg_wm_base.get_xdg_surface(7, 6)
+                    + pack_msg(7, 1, struct.pack("<I", 8))        # xdg_surface.get_toplevel(8)
+                    + pack_msg(6, 6)                              # wl_surface.commit()
+                )
+                msgs = read_until(client, lambda ms: any(oid == 7 and op == 0 for oid, op, _ in ms))
+                self.assertTrue(any(oid == 8 and op == 0 for oid, op, _ in msgs))  # xdg_toplevel.configure
+        self.assertFalse(server.runtime_dir.exists())
 
     def test_plugin_manifest_has_explicit_build_and_dependencies(self):
         self.assertEqual(plugin_spec("https://example.test/plugin.git"),
@@ -212,7 +253,7 @@ class RuntimeTests(unittest.TestCase):
         source = self.root / "bundle.tar"
         with tarfile.open(source, "w") as archive:
             item = tarfile.TarInfo("runtime/runtime.json")
-            content = b'{"format": 2}'
+            content = json.dumps({"format": RUNTIME_FORMAT}).encode()
             item.size = len(content)
             archive.addfile(item, io.BytesIO(content))
         return source
@@ -221,7 +262,7 @@ class RuntimeTests(unittest.TestCase):
         from bnk.runtime.install import change_plugins
         record = {"name": "example", "repo": "example", "ref": "main", "deps": [],
                   "build": "python", "commit": "before", "artifacts": ["plugins/example"]}
-        metadata = {"format": 2, "plugins": [record]}
+        metadata = {"format": RUNTIME_FORMAT, "plugins": [record]}
         (self.runtime / "runtime.json").write_text(json.dumps(metadata))
         original = self.runtime / "plugins/example"
         original.mkdir(parents=True)
@@ -253,7 +294,7 @@ class RuntimeTests(unittest.TestCase):
         binary = self.root / "binary"
         binary.touch()
         sessions = SessionStore(lambda *args, **kwargs: FakeView())
-        (self.runtime / "runtime.json").write_text(json.dumps({"format": 2, "plugins": [
+        (self.runtime / "runtime.json").write_text(json.dumps({"format": RUNTIME_FORMAT, "plugins": [
             {"name": "example", "repo": "example", "ref": "main", "deps": [],
              "build": "python", "artifacts": ["plugins/example"]}]}))
         with patch("bnk.runtime.install.supervisor_pid", return_value=123), \

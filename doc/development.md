@@ -30,10 +30,10 @@ uv build
 
 ## Native dependencies
 
-`src/bnk/runtime/defaults/libraries/` pins Ubuntu 24.04 packages and checksums for each supported architecture. Refresh with:
+`src/bnk/runtime/defaults/libraries.json` pins the prebuilt Ubuntu 24.04 shared library bundles and checksums for each supported architecture. Rebuild with Docker or Podman:
 
 ```sh
-uv run --script scripts/refresh-runtime-libraries
+./scripts/build-native-libs --tag TAG
 ```
 
-Review the manifest diff and run the runtime check. Packages are extracted without running setup scripts. Binary Ninja supplies Qt and Python; the host supplies glibc. Preserve the Xvfb relocation and dependency checks when updating packages.
+Publish the resulting archives in `dist/native-libs/` to the matching release, review the manifest diff, and run the runtime check. Binary Ninja supplies Qt and Python; the host supplies glibc; `bnk` provides the headless Wayland server. Use `BNK_NATIVE_LIBS=PATH` to test a local bundle.

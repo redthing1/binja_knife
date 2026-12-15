@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Build minimal Linux native library bundles (x86_64 and aarch64) in an Ubuntu 24.04 container.
+
+Usage:
+    ./scripts/build-native-libs [--tag native-libs-v1] [--out dist/native-libs]
+
+Requires docker or podman on the host. No QEMU/binfmt is required: both x86_64
+and aarch64 ELF DT_NEEDED closures are resolved directly with readelf.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = "redthing1/binja_knife"
+DEFAULT_TAG = "native-libs-v1"
+GLIBC_MIN = "2.39"
+
+CONTAINER_SCRIPT = r'''
+import concurrent.futures
+import hashlib
+import json
+import lzma
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+from pathlib import Path
+
+OUT = Path(sys.argv[1])
+ARCHES = {
+    "x86_64": ("amd64", "x86_64-linux-gnu", "http://archive.ubuntu.com/ubuntu/"),
+    "aarch64": ("arm64", "aarch64-linux-gnu", "http://ports.ubuntu.com/ubuntu-ports/"),
+}
+ROOT_PACKAGES = [
+    "libbz2-1.0",
+    "libcurl4t64",
+    "libdbus-1-3",
+    "libegl1",
+    "libexpat1",
+    "libffi8",
+    "libfontconfig1",
+    "libfreetype6",
+    "libgcc-s1",
+    "libgl1",
+    "liblzma5",
+    "libsqlite3-0",
+    "libssl3t64",
+    "libstdc++6",
+    "libuuid1",
+    "libwayland-client0",
+    "libwayland-cursor0",
+    "libx11-6",
+    "libxkbcommon0",
+    "zlib1g",
+]
+ROOT_SONAMES = [
+    "libbz2.so.1.0",
+    "libcrypto.so.3",
+    "libcurl.so.4",
+    "libdbus-1.so.3",
+    "libEGL.so.1",
+    "libexpat.so.1",
+    "libffi.so.8",
+    "libfontconfig.so.1",
+    "libfreetype.so.6",
+    "libgcc_s.so.1",
+    "libGL.so.1",
+    "liblzma.so.5",
+    "libsqlite3.so.0",
+    "libssl.so.3",
+    "libstdc++.so.6",
+    "libuuid.so.1",
+    "libwayland-client.so.0",
+    "libwayland-cursor.so.0",
+    "libX11.so.6",
+    "libxkbcommon.so.0",
+    "libz.so.1",
+]
+HOST_LIBC = {
+    "libc.so.6",
+    "libm.so.6",
+    "libpthread.so.0",
+    "libdl.so.2",
+    "librt.so.1",
+    "libresolv.so.2",
+    "libutil.so.1",
+    "ld-linux-x86-64.so.2",
+    "ld-linux-aarch64.so.1",
+}
+
+
+def read_packages(package_arch: str, base: str) -> dict[str, dict[str, str]]:
+    packages: dict[str, dict[str, str]] = {}
+    for suite in ("noble", "noble-updates", "noble-security"):
+        for component in ("main", "universe"):
+            url = f"{base}dists/{suite}/{component}/binary-{package_arch}/Packages.xz"
+            with urllib.request.urlopen(url, timeout=120) as response:
+                content = lzma.decompress(response.read()).decode()
+            for block in content.split("\n\n"):
+                fields = dict(
+                    line.split(": ", 1)
+                    for line in block.splitlines()
+                    if ": " in line and not line.startswith(" ")
+                )
+                if "Package" in fields:
+                    packages[fields["Package"]] = fields
+    return packages
+
+
+def select_packages(packages: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
+    selected: dict[str, dict[str, str]] = {}
+    providers: dict[str, str] = {}
+    for name, pkg in packages.items():
+        for prov in pkg.get("Provides", "").split(","):
+            virtual = re.split(r"[\s:(]", prov.strip())[0]
+            if virtual:
+                providers[virtual] = name
+
+    def visit(name: str) -> None:
+        if name in selected or name in {"libc6", "libc-bin", "debconf"}:
+            return
+        if name not in ROOT_PACKAGES and not name.startswith("lib"):
+            return
+        if name in {"libglx-mesa0", "libegl-mesa0"}:
+            return
+        pkg = packages[name]
+        selected[name] = pkg
+        deps = pkg.get("Depends", "") + "," + pkg.get("Pre-Depends", "")
+        for group in deps.split(","):
+            choices = [re.split(r"[\s:(]", c.strip())[0] for c in group.split("|")]
+            choices = [c for c in choices if c]
+            if not choices:
+                continue
+            avail = next(
+                (c if c in packages else providers[c] for c in choices if c in packages or c in providers),
+                None,
+            )
+            if avail is None:
+                raise ValueError(f"unresolved dependency of {name}: {group}")
+            visit(avail)
+
+    for root in ROOT_PACKAGES:
+        visit(root)
+    return selected
+
+
+def fetch_and_extract(base: str, pkg: dict[str, str], rootfs: Path) -> None:
+    url = base + pkg["Filename"]
+    with urllib.request.urlopen(url, timeout=120) as resp:
+        data = resp.read()
+    if hashlib.sha256(data).hexdigest() != pkg["SHA256"]:
+        raise ValueError(f"checksum mismatch for {pkg['Package']}")
+    with tempfile.NamedTemporaryFile(suffix=".deb") as tmp:
+        tmp.write(data)
+        tmp.flush()
+        subprocess.run(["dpkg-deb", "-x", tmp.name, str(rootfs)], check=True)
+
+
+def dt_needed(elf_path: Path) -> list[str]:
+    out = subprocess.run(["readelf", "-d", str(elf_path)], capture_output=True, text=True, check=True).stdout
+    needed = []
+    for line in out.splitlines():
+        if "(NEEDED)" in line:
+            needed.append(line.split("[", 1)[1].rstrip("]"))
+    return needed
+
+
+def build_arch(arch: str, pkg_arch: str, triplet: str, base: str) -> None:
+    print(f"=== Building {arch} ({pkg_arch}) ===", flush=True)
+    packages = read_packages(pkg_arch, base)
+    selected = select_packages(packages)
+    print(f"  selected {len(selected)} packages", flush=True)
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        rootfs = root / "rootfs"
+        rootfs.mkdir()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(fetch_and_extract, base, pkg, rootfs) for pkg in selected.values()]
+            for fut in futs:
+                fut.result()
+
+        # Index all libraries in the extracted rootfs (multiarch lib dirs).
+        search_dirs = [
+            rootfs / "usr/lib" / triplet,
+            rootfs / "lib" / triplet,
+            rootfs / "usr/lib",
+            rootfs / "lib",
+        ]
+
+        def resolve_soname(soname: str) -> Path:
+            for d in search_dirs:
+                cand = d / soname
+                if cand.exists() or cand.is_symlink():
+                    # Resolve symlinks relative to rootfs
+                    cur = cand
+                    seen = set()
+                    while cur.is_symlink():
+                        if cur in seen:
+                            raise ValueError(f"symlink loop for {soname}")
+                        seen.add(cur)
+                        target = os.readlink(cur)
+                        if target.startswith("/"):
+                            cur = rootfs / target.lstrip("/")
+                        else:
+                            cur = cur.parent / target
+                    if cur.is_file():
+                        return cur
+            raise FileNotFoundError(f"{arch}: missing library {soname}")
+
+        # BFS over DT_NEEDED closure starting from ROOT_SONAMES.
+        collected: dict[str, Path] = {}
+        queue = list(ROOT_SONAMES)
+        while queue:
+            soname = queue.pop(0)
+            if soname in HOST_LIBC or soname in collected:
+                continue
+            real = resolve_soname(soname)
+            collected[soname] = real
+            for dep in dt_needed(real):
+                if dep not in HOST_LIBC and dep not in collected:
+                    queue.append(dep)
+
+        stage = root / "stage"
+        lib_dir = stage / "lib"
+        lib_dir.mkdir(parents=True)
+        # Copy each unique real ELF once and link every SONAME to it.
+        copied_reals: dict[Path, str] = {}
+        for soname, real in sorted(collected.items()):
+            real_name = copied_reals.get(real)
+            if real_name is None:
+                real_name = real.name
+                if (lib_dir / real_name).exists():
+                    real_name = soname
+                shutil.copy2(real, lib_dir / real_name)
+                (lib_dir / real_name).chmod(0o644)
+                copied_reals[real] = real_name
+            if soname != real_name:
+                link = lib_dir / soname
+                if not link.exists() and not link.is_symlink():
+                    link.symlink_to(real_name)
+
+        manifest = {
+            "platform": f"linux-{arch}",
+            "triplet": triplet,
+            "glibc": "2.39",
+            "sonames": sorted(collected),
+            "packages": {name: pkg["Version"] for name, pkg in sorted(selected.items())},
+        }
+        (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+        out_path = OUT / f"bnk-native-linux-{arch}.tar.zst"
+        with out_path.open("wb") as fout:
+            proc = subprocess.Popen(
+                ["zstd", "-T0", "-19", "-c"],
+                stdin=subprocess.PIPE,
+                stdout=fout,
+            )
+            try:
+                with tarfile.open(fileobj=proc.stdin, mode="w|") as tar:
+                    for item in sorted(stage.rglob("*")):
+                        rel = item.relative_to(stage)
+                        info = tar.gettarinfo(item, arcname=str(rel))
+                        info.uid = info.gid = 0
+                        info.uname = info.gname = "root"
+                        info.mtime = 0
+                        if item.is_file() and not item.is_symlink():
+                            with item.open("rb") as fh:
+                                tar.addfile(info, fh)
+                        else:
+                            tar.addfile(info)
+            finally:
+                proc.stdin.close()
+            if proc.wait() != 0:
+                raise RuntimeError("zstd failed")
+        raw_mb = sum(p.stat().st_size for p in lib_dir.iterdir() if not p.is_symlink()) / (1024 * 1024)
+        zst_mb = out_path.stat().st_size / (1024 * 1024)
+        print(f"  wrote {out_path.name}: {len(collected)} sonames, {raw_mb:.2f} MB raw -> {zst_mb:.2f} MB zst", flush=True)
+
+
+for arch, (pkg_arch, triplet, base) in ARCHES.items():
+    build_arch(arch, pkg_arch, triplet, base)
+'''
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tag", default=DEFAULT_TAG, help=f"GitHub release tag (default: {DEFAULT_TAG})")
+    parser.add_argument("--out", type=Path, default=Path("dist/native-libs"), help="Output directory")
+    parser.add_argument("--no-update-manifest", action="store_true", help="Do not update defaults/libraries.json")
+    args = parser.parse_args()
+
+    engine = shutil.which("docker") or shutil.which("podman")
+    if not engine:
+        sys.exit("error: docker or podman is required")
+
+    repo_root = Path(__file__).resolve().parents[1]
+    out_dir = (repo_root / args.out).resolve() if not args.out.is_absolute() else args.out.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    setup = (
+        "apt-get update -qq && "
+        "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "
+        "python3 binutils zstd ca-certificates >/dev/null && "
+        "python3 - /out"
+    )
+    subprocess.run(
+        [engine, "run", "--rm", "-i", "-v", f"{out_dir}:/out", "ubuntu:24.04", "bash", "-ec", setup],
+        input=CONTAINER_SCRIPT,
+        text=True,
+        check=True,
+    )
+
+    arches = {}
+    for arch in ("x86_64", "aarch64"):
+        bundle = out_dir / f"bnk-native-linux-{arch}.tar.zst"
+        digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        url = f"https://github.com/{REPO}/releases/download/{args.tag}/{bundle.name}"
+        arches[arch] = {
+            "platform": f"linux-{arch}",
+            "glibc": GLIBC_MIN,
+            "url": url,
+            "sha256": digest,
+        }
+        print(f"{bundle.name}  {digest}  ({bundle.stat().st_size / (1024 * 1024):.2f} MB)")
+
+    if not args.no_update_manifest:
+        manifest_path = repo_root / "src/bnk/runtime/defaults/libraries.json"
+        manifest_path.write_text(json.dumps({"release": args.tag, "architectures": arches}, indent=2) + "\n")
+        print(f"Updated {manifest_path}")
+
+
+if __name__ == "__main__":
+    main()
