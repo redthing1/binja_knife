@@ -17,7 +17,7 @@ from typer.testing import CliRunner
 
 from bnk.cli import app
 from bnk.client import BnkError
-from bnk.runtime.install import RUNTIME_FORMAT, activate, install, link, unlink, unpack
+from bnk.runtime.install import RUNTIME_FORMAT, activate, change_plugins, install, link, uninstall, unlink, unpack
 from bnk.runtime.plugins import PluginSpec, plugin_spec
 from bnk.runtime.native import library_path, load_manifest
 from bnk.runtime.process import stop
@@ -375,6 +375,41 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(len(removed), 2)
             self.assertFalse((home / "binaryninja").is_symlink())
             self.assertFalse((home / ".binaryninja").is_symlink())
+
+    def test_plugins_remove_deletes_artifacts_and_protects_knife_server(self):
+        knife = {"name": "knife_server", "repo": "knife", "ref": "main", "deps": [],
+                 "build": "python", "commit": "a", "artifacts": ["plugins/knife_server"]}
+        extra = {"name": "extra", "repo": "extra", "ref": "main", "deps": [],
+                 "build": "cmake", "commit": "b", "artifacts": ["plugins/extra.so"]}
+        (self.runtime / "runtime.json").write_text(json.dumps({"format": RUNTIME_FORMAT, "plugins": [knife, extra]}))
+        (self.runtime / "plugins/knife_server").mkdir(parents=True)
+        (self.runtime / "plugins/extra.so").write_bytes(b"elf")
+        with self.assertRaisesRegex(ValueError, "cannot remove knife_server"):
+            change_plugins(remove="knife_server")
+        with patch("bnk.runtime.install.supervisor_pid", return_value=None), \
+             patch("bnk.runtime.install.validate"), \
+             patch("bnk.runtime.install.start"), \
+             patch("bnk.runtime.install.validate_plugins"):
+            change_plugins(remove="extra", report=lambda text: None)
+        self.assertFalse((self.runtime / "plugins/extra.so").exists())
+        self.assertEqual(json.loads((self.runtime / "runtime.json").read_text())["plugins"], [knife])
+
+    def test_uninstall_stops_unlinks_and_removes_runtime(self):
+        (self.runtime / "binaryninja").mkdir(parents=True)
+        (self.runtime / "plugins").mkdir()
+        (self.runtime / "python").mkdir()
+        (self.runtime / "runtime.json").write_text(json.dumps({"format": RUNTIME_FORMAT, "python": "313"}))
+        home = self.root / "home"
+        home.mkdir()
+        with patch.dict(os.environ, {"HOME": str(home)}), \
+             patch("bnk.runtime.install.stop", return_value=False):
+            link()
+            self.assertTrue(uninstall())
+            self.assertFalse(self.runtime.exists())
+            self.assertFalse((self.root / "state/bnk/profile").exists())
+            self.assertFalse((home / "binaryninja").is_symlink())
+            self.assertFalse((home / ".binaryninja").is_symlink())
+            self.assertFalse(uninstall())
 
 
 if __name__ == "__main__":

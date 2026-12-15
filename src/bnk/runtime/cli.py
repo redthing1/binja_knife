@@ -78,6 +78,22 @@ def logs(
 
 
 @app.command()
+def start() -> None:
+    """Start the local runtime."""
+    from bnk.runtime.process import lock, start as start_runtime, supervisor_pid
+    try:
+        runtime, state = runtime_dir(), state_dir()
+        with lock(state):
+            if not (runtime / "runtime.json").is_file():
+                raise BnkError("no local runtime; use bnk runtime install ARCHIVE", kind="runtime")
+            already = supervisor_pid(state) is not None
+            start_runtime(runtime, state)
+        typer.echo("Runtime is already running." if already else "Runtime started.")
+    except (BnkError, OSError) as error:
+        _fail(error)
+
+
+@app.command()
 def stop() -> None:
     """Stop the runtime, discarding its in-memory sessions."""
     from bnk.runtime.process import lock, stop as stop_runtime
@@ -85,6 +101,17 @@ def stop() -> None:
         with lock(state_dir()):
             stopped = stop_runtime()
         typer.echo("Runtime stopped." if stopped else "Runtime is already stopped.")
+    except (BnkError, OSError) as error:
+        _fail(error)
+
+
+@app.command()
+def uninstall() -> None:
+    """Stop and remove the local runtime."""
+    from bnk.runtime.install import uninstall as uninstall_runtime
+    try:
+        removed = uninstall_runtime()
+        typer.echo("Runtime uninstalled." if removed else "No local runtime installed.")
     except (BnkError, OSError) as error:
         _fail(error)
 
@@ -115,7 +142,7 @@ def link() -> None:
 
 @app.command()
 def unlink() -> None:
-    """Remove ~/binaryninja and ~/.binaryninja symlinks pointing to the local runtime."""
+    """Remove ~/binaryninja and ~/.binaryninja runtime symlinks."""
     from bnk.runtime.install import unlink as unlink_runtime
     try:
         removed = unlink_runtime()
@@ -186,5 +213,16 @@ def plugins_update(name: Annotated[str | None, typer.Argument(help="Installed na
     try:
         change_plugins(name=name, report=lambda text: typer.echo(text, err=True))
         typer.echo("Plugins ready.")
+    except (BnkError, OSError, ValueError) as error:
+        _fail(error)
+
+
+@plugins_app.command("remove")
+def plugins_remove(name: Annotated[str, typer.Argument(help="Installed plugin name to remove.")]) -> None:
+    """Remove an installed plugin."""
+    from bnk.runtime.install import change_plugins
+    try:
+        change_plugins(remove=name, report=lambda text: typer.echo(text, err=True))
+        typer.echo("Plugin removed.")
     except (BnkError, OSError, ValueError) as error:
         _fail(error)

@@ -189,7 +189,8 @@ def activate(staged: Path, runtime: Path, state: Path) -> None:
         shutil.rmtree(previous)
 
 
-def change_plugins(*, spec: PluginSpec | None = None, name: str | None = None, report=print) -> None:
+def change_plugins(*, spec: PluginSpec | None = None, name: str | None = None,
+                   remove: str | None = None, report=print) -> None:
     runtime, state = runtime_dir(), state_dir()
     with lock(state):
         metadata = json.loads((runtime / "runtime.json").read_text())
@@ -206,6 +207,12 @@ def change_plugins(*, spec: PluginSpec | None = None, name: str | None = None, r
             if name == "knife_server" or any(item["name"] == name for item in receipts):
                 raise ValueError(f"plugin already installed: {name}")
             selected = [{"name": name, **asdict(spec)}]
+        elif remove is not None:
+            if remove == "knife_server":
+                raise ValueError("cannot remove knife_server")
+            selected = [item for item in receipts if item["name"] == remove]
+            if not selected:
+                raise ValueError(f"plugin not installed: {remove}")
         else:
             selected = [item for item in receipts if name is None or item["name"] == name]
             if not selected:
@@ -227,9 +234,13 @@ def change_plugins(*, spec: PluginSpec | None = None, name: str | None = None, r
                             shutil.rmtree(path)
                         else:
                             path.unlink(missing_ok=True)
-                    desired = spec or PluginSpec(item["repo"], item["ref"], item["deps"], item["build"])
-                    receipt = prepare(staged, desired, item["name"], report)
-                    receipts = [r for r in receipts if r["name"] != item["name"]] + [receipt]
+                    if remove is not None:
+                        report(f"Removing {item['name']}")
+                        receipts = [r for r in receipts if r["name"] != item["name"]]
+                    else:
+                        desired = spec or PluginSpec(item["repo"], item["ref"], item["deps"], item["build"])
+                        receipt = prepare(staged, desired, item["name"], report)
+                        receipts = [r for r in receipts if r["name"] != item["name"]] + [receipt]
                 if any(item["build"] == "python" for item in selected):
                     dependencies(staged, receipts)
                 metadata["plugins"] = receipts
@@ -243,6 +254,22 @@ def change_plugins(*, spec: PluginSpec | None = None, name: str | None = None, r
                 request(Endpoint("127.0.0.1", 18812), "maintenance", {"enabled": False})
             start(runtime, state)
             raise
+
+
+def uninstall() -> bool:
+    """Stop the runtime, unlink standard paths, and remove installed files and state."""
+    runtime, state = runtime_dir(), state_dir()
+    with lock(state):
+        if not runtime.exists() and not (state / "profile").exists():
+            return False
+        stop(state)
+        unlink()
+        for path in (runtime, runtime.with_name(runtime.name + ".previous"), state / "profile"):
+            if path.exists():
+                shutil.rmtree(path)
+        for name in ("runtime.log", "install.log", "process.json"):
+            (state / name).unlink(missing_ok=True)
+        return True
 
 
 def pack(destination: Path) -> None:

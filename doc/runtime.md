@@ -14,7 +14,9 @@ Use `--license-file PATH` if the archive lacks a license. `BN_LICENSE` overrides
 ```sh
 bnk runtime status
 bnk runtime logs
+bnk runtime start
 bnk runtime stop
+bnk runtime uninstall
 ```
 
 Ordinary commands start the runtime as needed. Binary Ninja runs headlessly against an embedded Wayland server and restarts after crashes. Save before stopping; shutdown discards in-memory sessions. Stop the runtime before reinstalling.
@@ -31,6 +33,7 @@ bnk runtime plugins add REPO
 bnk runtime plugins add REPO --build cmake
 bnk runtime plugins add REPO --build cargo
 bnk runtime plugins update NAME
+bnk runtime plugins remove NAME
 ```
 
 `REPO` accepts a Git URL or local checkout. Inventory shows installed names, sources, commits, and load state. Omit `NAME` to update all plugins. Close all sessions before changing plugins; replacements are validated before activation.
