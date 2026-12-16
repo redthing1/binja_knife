@@ -36,7 +36,7 @@ def _fail(error: Exception) -> Never:
 @app.command()
 def install(
     archive: Annotated[Path, typer.Argument(help="Your Binja archive or a prepared runtime bundle.")],
-    plugins: Annotated[Path | None, typer.Option(help="Plugin manifest (defaults follow main).")] = None,
+    plugins: Annotated[Path | None, typer.Option(help="Plugin manifest to install alongside Knife.")] = None,
     license_file: Annotated[Path | None, typer.Option(help="License file if absent from the archive.")] = None,
 ) -> None:
     """Install, check, and start a local runtime."""
@@ -119,11 +119,15 @@ def uninstall() -> None:
 @app.command()
 def pack(
     archive: Annotated[Path, typer.Argument(help="Destination .tar.zst (includes the bundled license).")],
+    include_plugins: Annotated[
+        bool,
+        typer.Option("--include-plugins", help="Include extra installed plugins and their dependencies."),
+    ] = False,
 ) -> None:
-    """Package the installed runtime for offline installation elsewhere."""
+    """Package the base runtime for offline installation elsewhere."""
     from bnk.runtime.install import pack as pack_runtime
     try:
-        pack_runtime(archive)
+        pack_runtime(archive, include_plugins=include_plugins)
         typer.echo(f"Packed {archive}")
     except (BnkError, OSError, ValueError, tarfile.TarError) as error:
         _fail(error)

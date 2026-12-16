@@ -15,8 +15,7 @@ from pathlib import Path
 from bnk.client import BnkError
 from bnk.runtime.paths import cache_dir
 
-DEFAULTS = Path(__file__).with_name("defaults")
-MANIFEST_PATH = DEFAULTS / "libraries.json"
+MANIFEST_PATH = Path(__file__).with_name("defaults") / "libraries.json"
 
 MACHINE_ALIASES = {"amd64": "x86_64", "arm64": "aarch64"}
 

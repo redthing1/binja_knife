@@ -497,17 +497,76 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue((py_lib / "libpython3.13.so").is_symlink())
         self.assertEqual(os.readlink(py_lib / "libpython3.13.so"), "libpython3.13.so.1.0")
 
-    def test_pack_excludes_pycache_and_pyc_files(self):
-        (self.runtime / "python/pkg/__pycache__").mkdir(parents=True)
-        (self.runtime / "python/pkg/mod.py").write_text("x = 1\n")
-        (self.runtime / "python/pkg/__pycache__/mod.cpython-313.pyc").write_bytes(b"pyc")
-        bundle = self.root / "bundle.tar.zst"
-        pack(bundle)
-        extracted = self.root / "unpacked"
-        extracted.mkdir()
-        unpack(bundle, extracted)
-        self.assertTrue((extracted / "runtime/python/pkg/mod.py").is_file())
-        self.assertFalse((extracted / "runtime/python/pkg/__pycache__").exists())
+    def test_pack_defaults_to_knife_only_base_and_include_plugins_keeps_all(self):
+        knife = {"name": "knife_server", "repo": "knife", "ref": "main", "deps": [],
+                 "build": "python", "commit": "a", "artifacts": ["plugins/knife_server"]}
+        extra = {"name": "extra", "repo": "extra", "ref": "main", "deps": ["pkg"],
+                 "build": "python", "commit": "b", "artifacts": ["plugins/extra"]}
+        native = {"name": "native", "repo": "native", "ref": "main", "deps": [],
+                  "build": "cmake", "commit": "c", "artifacts": ["plugins/native.so"]}
+        (self.runtime / "runtime.json").write_text(json.dumps({
+            "format": RUNTIME_FORMAT, "python": "313", "plugins": [knife, extra, native],
+        }))
+        (self.runtime / "plugins/knife_server/__pycache__").mkdir(parents=True)
+        (self.runtime / "plugins/knife_server/__init__.py").write_text("ok = True\n")
+        (self.runtime / "plugins/knife_server/__pycache__/__init__.cpython-313.pyc").write_bytes(b"pyc")
+        (self.runtime / "plugins/extra").mkdir(parents=True)
+        (self.runtime / "plugins/extra/__init__.py").write_text("extra = True\n")
+        (self.runtime / "plugins/native.so").write_bytes(b"elf")
+        (self.runtime / "python/site-packages/pkg/__pycache__").mkdir(parents=True)
+        (self.runtime / "python/site-packages/pkg/mod.py").write_text("x = 1\n")
+        (self.runtime / "python/site-packages/pkg/__pycache__/mod.cpython-313.pyc").write_bytes(b"pyc")
+
+        base_bundle = self.root / "base.tar.zst"
+        pack(base_bundle)
+        base_out = self.root / "base"
+        base_out.mkdir()
+        unpack(base_bundle, base_out)
+        self.assertTrue((base_out / "runtime/plugins/knife_server/__init__.py").is_file())
+        self.assertFalse((base_out / "runtime/plugins/knife_server/__pycache__").exists())
+        self.assertFalse((base_out / "runtime/plugins/extra").exists())
+        self.assertFalse((base_out / "runtime/plugins/native.so").exists())
+        self.assertTrue((base_out / "runtime/python/site-packages").is_dir())
+        self.assertEqual(list((base_out / "runtime/python/site-packages").iterdir()), [])
+        base_meta = json.loads((base_out / "runtime/runtime.json").read_text())
+        self.assertIn("arch", base_meta)
+        self.assertEqual([item["name"] for item in base_meta["plugins"]], ["knife_server"])
+
+        full_bundle = self.root / "full.tar.zst"
+        pack(full_bundle, include_plugins=True)
+        full_out = self.root / "full"
+        full_out.mkdir()
+        unpack(full_bundle, full_out)
+        self.assertTrue((full_out / "runtime/plugins/extra/__init__.py").is_file())
+        self.assertTrue((full_out / "runtime/plugins/native.so").is_file())
+        self.assertTrue((full_out / "runtime/python/site-packages/pkg/mod.py").is_file())
+        self.assertFalse((full_out / "runtime/python/site-packages/pkg/__pycache__").exists())
+        full_meta = json.loads((full_out / "runtime/runtime.json").read_text())
+        self.assertIn("arch", full_meta)
+        self.assertEqual([item["name"] for item in full_meta["plugins"]], ["knife_server", "extra", "native"])
+
+    def test_prepared_bundle_rejects_mismatched_architecture(self):
+        source = self.root / "wrong-arch.tar"
+        with tarfile.open(source, "w") as archive:
+            item = tarfile.TarInfo("runtime/runtime.json")
+            content = json.dumps({"format": RUNTIME_FORMAT, "arch": "aarch64"}).encode()
+            item.size = len(content)
+            archive.addfile(item, io.BytesIO(content))
+        with patch("bnk.runtime.install.check_platform"), \
+             patch("bnk.runtime.install.machine", return_value="x86_64"):
+            with self.assertRaisesRegex(BnkError, "bundle is for aarch64, not x86_64"):
+                install(source, report=lambda text: None)
+
+    def test_provision_without_manifest_installs_only_knife_server(self):
+        from bnk.runtime.plugins import provision
+        with patch("bnk.runtime.plugins.prepare", return_value={
+            "name": "knife_server", "build": "python", "deps": [], "artifacts": ["plugins/knife_server"],
+        }) as prep:
+            receipts = provision(self.runtime, None, report=lambda text: None)
+        prep.assert_called_once()
+        self.assertEqual(prep.call_args.args[2], "knife_server")
+        self.assertEqual([item["name"] for item in receipts], ["knife_server"])
+        self.assertTrue((self.runtime / "python/site-packages").is_dir())
 
 
 if __name__ == "__main__":

@@ -192,18 +192,21 @@ def dependencies(runtime: Path, receipts: list[dict]) -> None:
         if path.is_file() and item["name"] != "knife_server":
             requirements += ["-r", str(path)]
     if requirements:
+        if not shutil.which("uv"):
+            raise BnkError("uv is needed to install Python plugin dependencies", kind="runtime")
         metadata = json.loads((runtime / "runtime.json").read_text())
         run(["uv", "pip", "install", "--python", str(runtime / metadata["python_binary"]),
              "--target", str(site), *requirements],
             env={**os.environ, "LD_LIBRARY_PATH": library_path(runtime)})
 
 
-def provision(runtime: Path, manifest: Path, report=print) -> list[dict]:
+def provision(runtime: Path, manifest: Path | None, report=print) -> list[dict]:
     specs = [("knife_server", PluginSpec(os.environ.get("KNIFE_REPO", "https://github.com/redthing1/binja_knife")))]
-    for line in manifest.read_text().splitlines():
-        if line.strip() and not line.lstrip().startswith("#"):
-            spec = plugin_spec(line)
-            specs.append((spec.name, spec))
+    if manifest is not None:
+        for line in manifest.read_text().splitlines():
+            if line.strip() and not line.lstrip().startswith("#"):
+                spec = plugin_spec(line)
+                specs.append((spec.name, spec))
     if len({name for name, _ in specs}) != len(specs):
         raise ValueError("duplicate plugin name")
     receipts = [prepare(runtime, spec, name, report) for name, spec in specs]

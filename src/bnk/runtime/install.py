@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -16,7 +17,7 @@ from pathlib import Path
 
 from bnk.client import BnkError, request
 from bnk.endpoint import Endpoint
-from bnk.runtime.native import DEFAULTS, check_platform, install_libraries, library_path
+from bnk.runtime.native import check_platform, install_libraries, library_path, machine
 from bnk.runtime.paths import data_dir, runtime_dir, state_dir
 from bnk.runtime.process import lock, prepare_profile, start, stop, supervisor_pid
 from bnk.runtime.plugins import PluginSpec, dependencies, ensure_sdk, prepare, provision, run, validate_plugins
@@ -162,11 +163,22 @@ def trim_binaryninja(bn_root: Path) -> None:
             _remove_path(pycache)
 
 
-def _pack_filter(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
-    parts = Path(info.name).parts
-    if "__pycache__" in parts or info.name.endswith(".pyc"):
-        return None
-    return info
+def _pack_filter(*, include_plugins: bool) -> Callable[[tarfile.TarInfo], tarfile.TarInfo | None]:
+    def keep(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        parts = Path(info.name).parts
+        if "__pycache__" in parts or info.name.endswith(".pyc"):
+            return None
+        if parts == ("runtime", "runtime.json"):
+            return None
+        if not include_plugins and len(parts) >= 3:
+            if parts[1] == "plugins" and parts[2] != "knife_server":
+                return None
+            if parts[1] == "python" and (
+                len(parts) >= 4 or parts[2] != "site-packages" or not info.isdir()
+            ):
+                return None
+        return info
+    return keep
 
 
 def unpack(source: Path, destination: Path) -> None:
@@ -266,11 +278,14 @@ def install(source: Path, *, plugins: Path | None = None, license_file: Path | N
                 metadata = json.loads((staged / "runtime.json").read_text())
                 if metadata.get("format") != RUNTIME_FORMAT:
                     raise ValueError("unsupported runtime bundle format")
+                bundle_arch = metadata.get("arch")
+                if bundle_arch and bundle_arch != machine():
+                    raise BnkError(f"bundle is for {bundle_arch}, not {machine()}", kind="runtime")
             else:
                 bn_root = next((p for p in roots if (p / "binaryninja").is_file()), None)
                 if bn_root is None:
                     raise ValueError("archive contains neither a Binary Ninja installation nor a runtime bundle")
-                for command in ("git", "uv", "zstd"):
+                for command in ("git", "zstd"):
                     if not shutil.which(command):
                         raise BnkError(f"{command} is needed to prepare a runtime", kind="runtime")
                 staged.mkdir()
@@ -279,11 +294,11 @@ def install(source: Path, *, plugins: Path | None = None, license_file: Path | N
                 trim_binaryninja(staged / "binaryninja")
                 install_libraries(staged / "native", report)
                 python, library, version = _prepare_python(staged)
-                metadata = {"format": RUNTIME_FORMAT, "python": version,
+                metadata = {"format": RUNTIME_FORMAT, "arch": machine(), "python": version,
                             "python_binary": str(python.relative_to(staged)),
                             "python_library": str(library.relative_to(staged)), "plugins": []}
                 (staged / "runtime.json").write_text(json.dumps(metadata, indent=2) + "\n")
-                metadata["plugins"] = provision(staged, plugins or DEFAULTS / "plugins.manifest", report)
+                metadata["plugins"] = provision(staged, plugins, report)
                 (staged / "runtime.json").write_text(json.dumps(metadata, indent=2) + "\n")
             if license_file is not None:
                 shutil.copyfile(license_file.expanduser(), staged / "binaryninja/license.dat")
@@ -419,17 +434,26 @@ def uninstall() -> bool:
         return True
 
 
-def pack(destination: Path) -> None:
+def pack(destination: Path, *, include_plugins: bool = False) -> None:
     if not shutil.which("zstd"):
         raise BnkError("zstd is needed to create a runtime bundle", kind="runtime")
     destination = destination.expanduser().resolve()
     with lock(state_dir()):
-        if not (runtime_dir() / "runtime.json").is_file():
+        runtime = runtime_dir()
+        manifest = runtime / "runtime.json"
+        if not manifest.is_file():
             raise BnkError("no local runtime installed", kind="runtime")
-        if destination.is_relative_to(runtime_dir()):
+        if destination.is_relative_to(runtime):
             raise ValueError("bundle destination must be outside the runtime directory")
         if destination.exists():
             raise ValueError(f"destination already exists: {destination}")
+        metadata = json.loads(manifest.read_text())
+        if not include_plugins:
+            metadata["plugins"] = [
+                item for item in metadata.get("plugins", []) if item.get("name") == "knife_server"
+            ]
+        metadata.setdefault("arch", machine())
+        packed_meta = (json.dumps(metadata, indent=2) + "\n").encode()
         with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".bnk-pack-", delete=False) as output:
             temporary = Path(output.name)
             try:
@@ -437,7 +461,11 @@ def pack(destination: Path) -> None:
                                       stdout=output, stderr=subprocess.DEVNULL) as child:
                     try:
                         with tarfile.open(fileobj=child.stdin, mode="w|") as archive:
-                            archive.add(runtime_dir(), arcname="runtime", filter=_pack_filter)
+                            archive.add(runtime, arcname="runtime", filter=_pack_filter(include_plugins=include_plugins))
+                            info = tarfile.TarInfo("runtime/runtime.json")
+                            info.size = len(packed_meta)
+                            info.mode = 0o644
+                            archive.addfile(info, io.BytesIO(packed_meta))
                     finally:
                         child.stdin.close()
                     if child.wait():

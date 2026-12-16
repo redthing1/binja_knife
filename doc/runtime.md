@@ -5,7 +5,7 @@ bnk runtime install ./binaryninja-linux.tar.zst
 bnk open ./program
 ```
 
-Supply a Linux Binary Ninja ZIP or tar archive with bundled Python. Setup requires x86-64 or AArch64, glibc 2.39+, `sh`, Git, uv, zstd, and network access.
+Supply a Linux Binary Ninja ZIP or tar archive with bundled Python. Setup requires x86-64 or AArch64, glibc 2.39+, `sh`, Git, zstd, and network access.
 
 Use `--license-file PATH` if the archive lacks a license. `BN_LICENSE` overrides it at startup without being saved.
 
@@ -38,9 +38,15 @@ bnk runtime plugins remove NAME
 
 `REPO` accepts a Git URL or local checkout. Inventory shows installed names, sources, commits, and load state. Omit `NAME` to update all plugins. Close all sessions before changing plugins; replacements are validated before activation.
 
-[Default plugins](../src/bnk/runtime/defaults/plugins.manifest) resolve `main` during installation and explicit updates. Startup preserves installed versions. Use `--ref REF` to pin an added plugin.
+Installation includes only Knife; startup preserves installed versions. Use `--ref REF` to pin an added plugin. Common companion plugins:
 
-Python plugins install as directories. Their `requirements.txt` files and any `--dep PACKAGE` options resolve together in the bundled Python environment.
+```sh
+bnk runtime plugins add https://github.com/redthing1/binja_dumpling.git --dep msgpack
+bnk runtime plugins add https://github.com/redthing1/binja_gameroms_plugin.git
+bnk runtime plugins add https://github.com/redthing1/binja-armgame-platform --build cmake
+```
+
+Python plugins install as directories. Their `requirements.txt` files and any `--dep PACKAGE` options resolve together with `uv` in the bundled Python environment.
 
 Native builds use the SDK selected by the runtime's `api_REVISION.txt`.
 
@@ -58,16 +64,17 @@ To customize initial setup, pass `--plugins FILE` with manifest entries:
 <repo> [ref] [deps=a,b] [build=python|cmake|cargo]
 ```
 
-Blank lines and comments are ignored. An empty manifest installs only Knife.
+Blank lines and comments are ignored.
 
 ## Bundles and storage
 
 ```sh
 bnk runtime pack ./runtime.tar.zst
+bnk runtime pack ./runtime-full.tar.zst --include-plugins
 bnk runtime install ./runtime.tar.zst
 ```
 
-Bundles install offline on compatible systems of the same architecture. They include plugins, dependencies, and any stored license; logs and analysis sessions are excluded.
+Bundles install offline on compatible systems of the same architecture. By default, `pack` includes Binary Ninja, Knife, native libraries, and any stored license; pass `--include-plugins` to also include extra installed plugins and dependencies. Logs and analysis sessions are excluded.
 
 | Default path | Contents | Override |
 | --- | --- | --- |

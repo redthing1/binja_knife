@@ -2,7 +2,7 @@
 """Exercise a real runtime in temporary XDG directories. Requires port 18812 free.
 
 Run with: uv run --locked python scripts/check-runtime ARCHIVE
-Accepts an original Binja archive or prepared bundle with the default plugins.
+Accepts an original Binja archive or prepared bundle.
 """
 from __future__ import annotations
 
@@ -73,7 +73,7 @@ def main():
             refused = cli("open", "/usr/bin/true", "-s", "smoke", "--view", "Raw", ok=False)
             assert refused.returncode != 0
             contains(refused.stderr, "uses ELF")
-            refused = cli("runtime", "plugins", "update", "binja_gameroms_plugin", ok=False)
+            refused = cli("runtime", "plugins", "update", "knife_server", ok=False)
             assert refused.returncode != 0
             contains(refused.stderr, "close all sessions")
             contains(cli("eval", "__import__('sqlite3').connect(':memory:').execute('select 42').fetchone()").stdout, "42")
@@ -100,30 +100,21 @@ def main():
             contains(cli("eval", "bv.get_comment_at(bv.entry_point)").stdout, "runtime persistence check")
             contains(cli("eval", "bv.read(bv.entry_point, 1).hex()").stdout, "90")
 
-            print("Opening synthetic inputs through both default plugins", flush=True)
+            print("Checking plugin add, update, and native ABI rejection", flush=True)
+            cli("close", "-s", "smoke", "--discard")
+            cli("runtime", "plugins", "add", "https://github.com/redthing1/binja_dumpling.git", "--dep", "msgpack", timeout=600)
+            contains(cli("runtime", "plugins").stdout, "binja_dumpling  running")
             dump = root / "sample.w1dump"
             payload = {"metadata": {"version": 1, "arch": "x86_64", "os": "linux", "pointer_size": 8},
                        "thread": {}, "modules": [],
                        "regions": [{"start": 0x1000, "end": 0x1010, "permissions": 5,
                                     "is_code": True, "data": b"\x90" * 15 + b"\xc3"}]}
+            cli("open", "/usr/bin/true", "-s", "smoke")
             cli("exec", f"import msgpack; from pathlib import Path; Path({str(dump)!r}).write_bytes(msgpack.packb({payload!r}))")
             contains(cli("open", dump, "-s", "dump").stdout, "W1Dump")
-            gba = bytearray(0x100)
-            gba[:4] = bytes.fromhex("feffffea")  # ARM branch to itself.
-            gba[0xB2] = 0x96
-            rom = root / "sample.gba"
-            rom.write_bytes(gba)
-            contains(cli("open", rom, "-s", "rom").stdout, "GBA")
-            contains(cli("summary", "-s", "rom").stdout, "armv7")
-            rom_database = root / "rom.bndb"
-            cli("save", rom_database, "-s", "rom")
-            cli("close", "-s", "rom", "--discard")
-            contains(cli("open", rom_database, "-s", "rom").stdout, "GBA")
-
-            print("Checking plugin updates and native ABI rejection", flush=True)
-            for name in ("smoke", "dump", "rom"):
+            for name in ("smoke", "dump"):
                 cli("close", "-s", name, "--discard")
-            cli("runtime", "plugins", "update", "binja_gameroms_plugin", timeout=600)
+            cli("runtime", "plugins", "update", "binja_dumpling", timeout=600)
             fixture = root / "native-smoke"
             shutil.copytree(Path(__file__).resolve().parents[1] / "tests/fixtures/native-plugin", fixture)
 
@@ -177,15 +168,22 @@ def main():
                     raise AssertionError(f"failed to recover from {executable} crash")
                 assert supervisor() == pid
 
-            print("Packing and reinstalling offline at a path containing spaces", flush=True)
-            bundle = root / "runtime.tar.zst"
-            cli("runtime", "pack", bundle)
+            print("Packing base and full bundles and reinstalling offline at a path containing spaces", flush=True)
+            base_bundle = root / "runtime-base.tar.zst"
+            full_bundle = root / "runtime-full.tar.zst"
+            cli("runtime", "pack", base_bundle)
+            cli("runtime", "pack", full_bundle, "--include-plugins")
             cli("runtime", "stop")
             env.update({"XDG_DATA_HOME": str(root / "relocated data"),
                         "XDG_STATE_HOME": str(root / "relocated state"),
                         "HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9",
                         "ALL_PROXY": "http://127.0.0.1:9", "UV_OFFLINE": "1"})
-            cli("runtime", "install", bundle)
+            cli("runtime", "install", base_bundle)
+            base_plugins = cli("runtime", "plugins").stdout
+            contains(base_plugins, "knife_server  running")
+            assert "native-smoke" not in base_plugins and "binja_dumpling" not in base_plugins, base_plugins
+            cli("runtime", "stop")
+            cli("runtime", "install", full_bundle)
             contains(cli("runtime", "plugins").stdout, "native-smoke  running")
             contains(cli("open", dump, "-s", "relocated").stdout, "W1Dump")
             contains(cli("eval", "__import__('msgpack').__version__").stdout, "result")
