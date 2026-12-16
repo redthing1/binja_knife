@@ -23,6 +23,15 @@ bnk runtime install ./binaryninja-linux.tar.zst
 
 Supply your own Linux Binary Ninja archive. The runtime starts automatically when needed. See [runtime setup](doc/runtime.md) for requirements, plugins, bundles, and existing installations.
 
+## Plugins
+
+The runtime starts with Knife only. Add loaders or platforms with `bnk runtime plugins add REPO`:
+
+- [binja_gameroms_plugin](https://github.com/redthing1/binja_gameroms_plugin) — game console ROM and executable loaders
+- [binja-armgame-platform](https://github.com/redthing1/binja-armgame-platform) — GBA, NDS, 3DS, and Switch architectures/platforms (`--build cmake`)
+- [binja-ps3-platform](https://github.com/redthing1/binja-ps3-platform) — PS3 PPU and SPU architectures/platforms (`--build cmake`)
+- [binja_dumpling](https://github.com/redthing1/binja_dumpling) — `.w1dump` memory snapshot loader (`--dep msgpack`)
+
 ## Python
 
 Use the Binary Ninja API for composed analysis:

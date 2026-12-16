@@ -38,13 +38,7 @@ bnk runtime plugins remove NAME
 
 `REPO` accepts a Git URL or local checkout. Inventory shows installed names, sources, commits, and load state. Omit `NAME` to update all plugins. Close all sessions before changing plugins; replacements are validated before activation.
 
-Installation includes only Knife; startup preserves installed versions. Use `--ref REF` to pin an added plugin. Common companion plugins:
-
-```sh
-bnk runtime plugins add https://github.com/redthing1/binja_dumpling.git --dep msgpack
-bnk runtime plugins add https://github.com/redthing1/binja_gameroms_plugin.git
-bnk runtime plugins add https://github.com/redthing1/binja-armgame-platform --build cmake
-```
+Installation includes only Knife; startup preserves installed versions. Use `--ref REF` to pin an added plugin. See [Plugins](../README.md#plugins) for common companion plugins.
 
 Python plugins install as directories. Their `requirements.txt` files and any `--dep PACKAGE` options resolve together with `uv` in the bundled Python environment.
 
