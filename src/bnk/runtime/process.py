@@ -145,6 +145,9 @@ def prepare_profile(runtime: Path, state: Path, *, port: int = PORT) -> tuple[Pa
         "knife_server.host": "127.0.0.1", "knife_server.port": port,
         "network.enableReleaseNotes": False, "network.enableUpdateChannelList": False,
         "network.enableUpdates": False,
+        "corePlugins.debugger": False, "corePlugins.ghidra": False,
+        "corePlugins.snippets": False, "corePlugins.triage": False,
+        "corePlugins.databaseViewer": False, "corePlugins.typeArchiveViewer": False,
     }
     (profile / "settings.json").write_text(json.dumps(settings))
     return profile, metadata

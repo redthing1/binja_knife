@@ -17,7 +17,9 @@ from typer.testing import CliRunner
 
 from bnk.cli import app
 from bnk.client import BnkError
-from bnk.runtime.install import RUNTIME_FORMAT, activate, change_plugins, install, link, uninstall, unlink, unpack
+from bnk.runtime.install import (
+    RUNTIME_FORMAT, activate, change_plugins, install, link, pack, trim_binaryninja, uninstall, unlink, unpack,
+)
 from bnk.runtime.plugins import PluginSpec, plugin_spec
 from bnk.runtime.native import library_path, load_manifest
 from bnk.runtime.process import stop
@@ -410,6 +412,102 @@ class RuntimeTests(unittest.TestCase):
             self.assertFalse((home / "binaryninja").is_symlink())
             self.assertFalse((home / ".binaryninja").is_symlink())
             self.assertFalse(uninstall())
+
+    def test_trim_binaryninja_prunes_unused_files_and_deduplicates_python(self):
+        bn = self.root / "bn"
+        for rel in (
+            "api-docs/index.html",
+            "docs/guide.html",
+            "plugins/lldb/lib/liblldb.so",
+            "plugins/libdebuggercore.so",
+            "plugins/libtriage.so",
+            "plugins/libghidra.so",
+            "plugins/Vector35_snippets/plugin.json",
+            "plugins/libarch_arm64.so",
+            "python3/PySide6/QtWidgets.abi3.so",
+            "python/binaryninjaui/ui.so",
+            "python/binaryninja/__init__.py",
+            "python/binaryninja/__pycache__/__init__.cpython-313.pyc",
+            "libQt6Core.so.6.11.1",
+            "libQt6Qml.so.6.11.1",
+            "qt/platforms/libqwayland.so",
+            "qt/platforms/libqxcb.so",
+            "qt/wayland-shell-integration/libxdg-shell.so",
+            "qt/wayland-shell-integration/libivi-shell.so",
+            "qt/translations/qt_fr.qm",
+        ):
+            target = bn / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"data")
+
+        # Bundled Python stdlib zip (with dead static lib + lib-dynload + ensurepip) and duplicate copy.
+        bundled_lib = bn / "plugins/python/bundled-python3/lib"
+        bundled_lib.mkdir(parents=True, exist_ok=True)
+        z1 = bundled_lib / "python313.zip"
+        with zipfile.ZipFile(z1, "w") as zf:
+            zf.writestr("os.py", "pass\n")
+            zf.writestr("config-3.13-x86_64-linux-gnu/libpython3.13.a", b"A" * 1024)
+            zf.writestr("lib-dynload/_ssl.so", b"B" * 512)
+            zf.writestr("ensurepip/_bundled/pip.whl", b"C" * 512)
+        z2 = bundled_lib / "python3.13.14.zip"
+        z2.write_bytes(z1.read_bytes())
+
+        # Unpacked dynload + internal C test extension.
+        dyn = bundled_lib / "python3.13/lib-dynload"
+        dyn.mkdir(parents=True, exist_ok=True)
+        (dyn / "_ssl.cpython-313-x86_64-linux-gnu.so").write_bytes(b"real-ext")
+        (dyn / "_testcapi.cpython-313-x86_64-linux-gnu.so").write_bytes(b"test-ext")
+
+        # Duplicate libpython copies.
+        py_lib = bn / "plugins/python/lib"
+        py_lib.mkdir(parents=True, exist_ok=True)
+        (py_lib / "libpython3.13.so.1.0").write_bytes(b"libpython-payload")
+        (py_lib / "libpython3.13.so").write_bytes(b"libpython-payload")
+
+        with patch("bnk.runtime.install._strip_unneeded"):
+            trim_binaryninja(bn)
+
+        # Trimmed away:
+        for removed in (
+            "api-docs", "docs", "plugins/lldb", "plugins/libdebuggercore.so",
+            "plugins/libtriage.so", "plugins/libghidra.so", "plugins/Vector35_snippets",
+            "python3/PySide6", "python/binaryninjaui", "python/binaryninja/__pycache__",
+            "libQt6Qml.so.6.11.1", "qt/platforms/libqxcb.so",
+            "qt/wayland-shell-integration/libivi-shell.so", "qt/translations",
+            "plugins/python/bundled-python3/lib/python3.13/lib-dynload/_testcapi.cpython-313-x86_64-linux-gnu.so",
+        ):
+            self.assertFalse((bn / removed).exists(), f"expected {removed} to be trimmed")
+
+        # Preserved:
+        for kept in (
+            "plugins/libarch_arm64.so", "python/binaryninja/__init__.py",
+            "libQt6Core.so.6.11.1", "qt/platforms/libqwayland.so",
+            "qt/wayland-shell-integration/libxdg-shell.so",
+            "plugins/python/bundled-python3/lib/python3.13/lib-dynload/_ssl.cpython-313-x86_64-linux-gnu.so",
+        ):
+            self.assertTrue((bn / kept).exists(), f"expected {kept} to be kept")
+
+        # Repacked stdlib zip drops dead entries and duplicate zip becomes a relative symlink.
+        with zipfile.ZipFile(z1) as zf:
+            self.assertEqual(zf.namelist(), ["os.py"])
+        self.assertTrue(z2.is_symlink())
+        self.assertEqual(os.readlink(z2), "python313.zip")
+
+        # Duplicate libpython becomes a relative symlink.
+        self.assertTrue((py_lib / "libpython3.13.so").is_symlink())
+        self.assertEqual(os.readlink(py_lib / "libpython3.13.so"), "libpython3.13.so.1.0")
+
+    def test_pack_excludes_pycache_and_pyc_files(self):
+        (self.runtime / "python/pkg/__pycache__").mkdir(parents=True)
+        (self.runtime / "python/pkg/mod.py").write_text("x = 1\n")
+        (self.runtime / "python/pkg/__pycache__/mod.cpython-313.pyc").write_bytes(b"pyc")
+        bundle = self.root / "bundle.tar.zst"
+        pack(bundle)
+        extracted = self.root / "unpacked"
+        extracted.mkdir()
+        unpack(bundle, extracted)
+        self.assertTrue((extracted / "runtime/python/pkg/mod.py").is_file())
+        self.assertFalse((extracted / "runtime/python/pkg/__pycache__").exists())
 
 
 if __name__ == "__main__":

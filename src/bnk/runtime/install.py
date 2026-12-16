@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -22,6 +23,150 @@ from bnk.runtime.plugins import PluginSpec, dependencies, ensure_sdk, prepare, p
 
 
 RUNTIME_FORMAT = 3
+
+_TRIM_PATHS = (
+    # Offline docs, examples, and crash reporter
+    "api-docs",
+    "docs",
+    "scc-docs",
+    "examples",
+    "crashpad_handler",
+    # Debugger, Ghidra GraalVM importer, SCC CLI, and pure-UI plugins
+    "plugins/lldb",
+    "plugins/libdebuggercore.so",
+    "plugins/libdebuggerui.so",
+    "plugins/Vector35_snippets",
+    "plugins/libtriage.so",
+    "plugins/libdatabase_viewer.so",
+    "plugins/libtarchive_viewer.so",
+    "plugins/libghidra.so",
+    "plugins/libghidra_import_core.so",
+    "plugins/libghidra_import_ui.so",
+    "plugins/scc",
+    # Unused Qt6 GUI/QML/X11/EglFS/PySide6/translations (headless Wayland uses libqwayland + libxdg-shell)
+    "python3/PySide6",
+    "python3/shiboken6",
+    "python3/PySide2",
+    "python/binaryninjaui",
+    "qt/translations",
+    "qt/imageformats",
+    "qt/egldeviceintegrations",
+    "qt/xcbglintegrations",
+    "qt/wayland-graphics-integration-client",
+    "qt/wayland-decoration-client",
+    "qt/iconengines",
+    "qt/platformthemes",
+    "qt/platforminputcontexts",
+    "qt/generic",
+    "qt/networkinformation",
+    "qt/platforms/libqxcb.so",
+)
+
+_TRIM_QT_GLOBS = (
+    "libQt6Qml.so*",
+    "libQt6XcbQpa.so*",
+    "libQt6OpenGL.so*",
+    "libQt6Svg.so*",
+    "libQt6PrintSupport.so*",
+    "libQt6EglFS*.so*",
+    "libQt6EglFs*.so*",
+    "libQt6WlShellIntegration.so*",
+    "libxcb-cursor.so*",
+)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _strip_unneeded(paths: list[Path]) -> None:
+    strip_bin = shutil.which("strip")
+    targets = [str(p) for p in paths if p.is_file() and not p.is_symlink()]
+    if strip_bin and targets:
+        subprocess.run([strip_bin, "--strip-unneeded", *targets], stderr=subprocess.DEVNULL)
+
+
+def trim_binaryninja(bn_root: Path) -> None:
+    """Remove headless-unused files, deduplicate bundled Python, and strip debug info."""
+    for rel in _TRIM_PATHS:
+        _remove_path(bn_root / rel)
+
+    shell_dir = bn_root / "qt/wayland-shell-integration"
+    if shell_dir.is_dir():
+        for entry in shell_dir.iterdir():
+            if entry.name != "libxdg-shell.so":
+                _remove_path(entry)
+
+    for pattern in _TRIM_QT_GLOBS:
+        for path in bn_root.glob(pattern):
+            _remove_path(path)
+
+    _strip_unneeded([p for p in bn_root.glob("libQt6*.so.*") if p.is_file() and not p.is_symlink()])
+
+    py_root = bn_root / "plugins/python"
+    bundled_lib = py_root / "bundled-python3/lib"
+    if bundled_lib.is_dir():
+        zips = sorted(p for p in bundled_lib.glob("python*.zip") if p.is_file() and not p.is_symlink())
+        if zips:
+            canonical = min(zips, key=lambda p: (len(p.name), p.name))
+            canonical_hash = _sha256_file(canonical)
+            duplicates = [p for p in zips if p != canonical and _sha256_file(p) == canonical_hash]
+            if zipfile.is_zipfile(canonical):
+                tmp_zip = canonical.with_suffix(".zip.tmp")
+                try:
+                    with zipfile.ZipFile(canonical, "r") as zin, zipfile.ZipFile(
+                        tmp_zip, "w", compression=zipfile.ZIP_DEFLATED
+                    ) as zout:
+                        for info in zin.infolist():
+                            top = info.filename.split("/", 1)[0]
+                            if top.startswith("config-") or top in {"lib-dynload", "ensurepip"}:
+                                continue
+                            zout.writestr(info, zin.read(info.filename))
+                    tmp_zip.replace(canonical)
+                finally:
+                    tmp_zip.unlink(missing_ok=True)
+            for dup in duplicates:
+                dup.unlink()
+                dup.symlink_to(canonical.name)
+
+        for dynload in bundled_lib.glob("python*/lib-dynload"):
+            for test_so in dynload.glob("_test*.so"):
+                _remove_path(test_so)
+            _strip_unneeded(list(dynload.glob("*.so")))
+
+    py_lib = py_root / "lib"
+    if py_lib.is_dir():
+        for full_so in sorted(py_lib.glob("libpython3.*.so.1.0")):
+            if not full_so.is_file() or full_so.is_symlink():
+                continue
+            short_so = py_lib / full_so.name.removesuffix(".1.0")
+            is_dup = short_so.is_file() and not short_so.is_symlink() and _sha256_file(short_so) == _sha256_file(full_so)
+            _strip_unneeded([full_so])
+            if is_dup:
+                short_so.unlink()
+                short_so.symlink_to(full_so.name)
+
+    if (bn_root / "python").is_dir():
+        for pycache in (bn_root / "python").rglob("__pycache__"):
+            _remove_path(pycache)
+
+
+def _pack_filter(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    parts = Path(info.name).parts
+    if "__pycache__" in parts or info.name.endswith(".pyc"):
+        return None
+    return info
 
 
 def unpack(source: Path, destination: Path) -> None:
@@ -130,6 +275,8 @@ def install(source: Path, *, plugins: Path | None = None, license_file: Path | N
                         raise BnkError(f"{command} is needed to prepare a runtime", kind="runtime")
                 staged.mkdir()
                 bn_root.rename(staged / "binaryninja")
+                report("Trimming headless runtime")
+                trim_binaryninja(staged / "binaryninja")
                 install_libraries(staged / "native", report)
                 python, library, version = _prepare_python(staged)
                 metadata = {"format": RUNTIME_FORMAT, "python": version,
@@ -286,11 +433,11 @@ def pack(destination: Path) -> None:
         with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".bnk-pack-", delete=False) as output:
             temporary = Path(output.name)
             try:
-                with subprocess.Popen(["zstd", "-T0", "-3", "-c"], stdin=subprocess.PIPE,
+                with subprocess.Popen(["zstd", "-T0", "-6", "-c"], stdin=subprocess.PIPE,
                                       stdout=output, stderr=subprocess.DEVNULL) as child:
                     try:
                         with tarfile.open(fileobj=child.stdin, mode="w|") as archive:
-                            archive.add(runtime_dir(), arcname="runtime")
+                            archive.add(runtime_dir(), arcname="runtime", filter=_pack_filter)
                     finally:
                         child.stdin.close()
                     if child.wait():
