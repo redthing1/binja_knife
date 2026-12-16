@@ -29,6 +29,7 @@ The runtime starts with Knife only. Add loaders or platforms with `bnk runtime p
 
 - [binja_gameroms_plugin](https://github.com/redthing1/binja_gameroms_plugin) — game console ROM and executable loaders
 - [binja-armgame-platform](https://github.com/redthing1/binja-armgame-platform) — GBA, NDS, 3DS, and Switch architectures/platforms (`--build cmake`)
+- [binja-ps2psp-platform](https://github.com/redthing1/binja-ps2psp-platform) — PS2 EE/IOP/VU and PSP Allegrex/VFPU architectures/platforms (`--build cmake`)
 - [binja-ps3-platform](https://github.com/redthing1/binja-ps3-platform) — PS3 PPU and SPU architectures/platforms (`--build cmake`)
 - [binja_dumpling](https://github.com/redthing1/binja_dumpling) — `.w1dump` memory snapshot loader (`--dep msgpack`)
 
