@@ -21,6 +21,8 @@ bnk runtime uninstall
 
 Ordinary commands start the runtime as needed. Binary Ninja runs headlessly against an embedded Wayland server and restarts after crashes. Save before stopping; shutdown discards in-memory sessions. Stop the runtime before reinstalling.
 
+`runtime.log` uses `InfoLog` by default and rotates to `runtime.log.1` at 10 MiB on startup. Pass `bnk runtime start --debug` (or set `BNK_RUNTIME_DEBUG=1`) to launch Binary Ninja with `--debug` and `DebugLog`, or set `BNK_LOG_LEVEL` (`DebugLog`, `InfoLog`, `WarningLog`, `ErrorLog`, `AlertLog`).
+
 Use `bnk open PATH --list-views` to inspect view types and `--view NAME` to choose one. Saved databases retain that choice.
 
 `bnk runtime link` symlinks `~/binaryninja` and `~/.binaryninja` for direct Python or CMake use (`bnk runtime unlink` removes them); `bnk runtime sdk` prints the matching `binaryninja-api` path.

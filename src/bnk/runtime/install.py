@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -19,7 +20,10 @@ from bnk.client import BnkError, request
 from bnk.endpoint import Endpoint
 from bnk.runtime.native import check_platform, install_libraries, library_path, machine
 from bnk.runtime.paths import data_dir, runtime_dir, state_dir
-from bnk.runtime.process import lock, prepare_profile, start, stop, supervisor_pid
+from bnk.runtime.process import (
+    PORT, debug_enabled, lock, log_level, prepare_profile, read_manifest, start, stop, supervisor_pid,
+    validate_plugin_receipts,
+)
 from bnk.runtime.plugins import PluginSpec, dependencies, ensure_sdk, prepare, provision, run, validate_plugins
 
 
@@ -254,6 +258,7 @@ def _prepare_python(runtime: Path) -> tuple[Path, Path, str]:
 def install(source: Path, *, plugins: Path | None = None, license_file: Path | None = None,
             report: Callable[[str], None] = print) -> Path:
     check_platform()
+    log_level(debug=debug_enabled())
     source = source.expanduser().resolve()
     if not source.is_file():
         raise BnkError(f"archive not found: {source}", kind="runtime")
@@ -275,12 +280,15 @@ def install(source: Path, *, plugins: Path | None = None, license_file: Path | N
                 if plugins is not None:
                     raise ValueError("--plugins applies to original Binja archives, not prepared bundles")
                 prepared.rename(staged)
-                metadata = json.loads((staged / "runtime.json").read_text())
+                metadata = read_manifest(staged, require_python=True)
                 if metadata.get("format") != RUNTIME_FORMAT:
                     raise ValueError("unsupported runtime bundle format")
                 bundle_arch = metadata.get("arch")
+                if bundle_arch is not None and not isinstance(bundle_arch, str):
+                    raise ValueError("invalid runtime manifest")
                 if bundle_arch and bundle_arch != machine():
                     raise BnkError(f"bundle is for {bundle_arch}, not {machine()}", kind="runtime")
+                validate_plugin_receipts(metadata.get("plugins", []))
             else:
                 bn_root = next((p for p in roots if (p / "binaryninja").is_file()), None)
                 if bn_root is None:
@@ -313,17 +321,29 @@ def validate(staged: Path, validation: Path, state: Path, report=print) -> None:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
+    failed = False
     try:
         start(staged, validation, port)
         validate_plugins(staged, port)
+        (state / "install.log").unlink(missing_ok=True)
     except BnkError as error:
+        failed = True
         target = state / "install.log"
         state.mkdir(parents=True, exist_ok=True)
         if (validation / "runtime.log").exists():
             shutil.copyfile(validation / "runtime.log", target)
-        raise BnkError(f"plugin startup check failed: {error}; see {target}", kind="runtime") from error
+            raise BnkError(f"plugin startup check failed: {error}; see {target}", kind="runtime") from error
+        target.unlink(missing_ok=True)
+        raise BnkError(f"plugin startup check failed: {error}", kind="runtime") from error
+    except BaseException:
+        failed = True
+        raise
     finally:
-        stop(validation)
+        try:
+            stop(validation)
+        except (BnkError, OSError):
+            if not failed:
+                raise
 
 
 def activate(staged: Path, runtime: Path, state: Path) -> None:
@@ -335,7 +355,7 @@ def activate(staged: Path, runtime: Path, state: Path) -> None:
     try:
         staged.rename(runtime)
         start(runtime, state)
-        validate_plugins(runtime, 18812)
+        validate_plugins(runtime, PORT)
     except BaseException as error:
         try:
             stop(state)
@@ -355,10 +375,10 @@ def change_plugins(*, spec: PluginSpec | None = None, name: str | None = None,
                    remove: str | None = None, report=print) -> None:
     runtime, state = runtime_dir(), state_dir()
     with lock(state):
-        metadata = json.loads((runtime / "runtime.json").read_text())
+        metadata = read_manifest(runtime, require_python=True, require_plugins=True)
         if metadata.get("format") != RUNTIME_FORMAT:
             raise ValueError("unsupported runtime format")
-        receipts = metadata["plugins"]
+        receipts = validate_plugin_receipts(metadata["plugins"], require_source=True, require_deps=True)
         for item in receipts:
             for artifact in item["artifacts"]:
                 parts = Path(artifact).parts
@@ -379,9 +399,10 @@ def change_plugins(*, spec: PluginSpec | None = None, name: str | None = None,
             selected = [item for item in receipts if name is None or item["name"] == name]
             if not selected:
                 raise ValueError(f"plugin not installed: {name}")
+        log_level(debug=debug_enabled())
         was_running = supervisor_pid(state) is not None
         if was_running:
-            request(Endpoint("127.0.0.1", 18812), "maintenance")
+            request(Endpoint("127.0.0.1", PORT), "maintenance")
         try:
             if was_running:
                 stop(state)
@@ -413,8 +434,14 @@ def change_plugins(*, spec: PluginSpec | None = None, name: str | None = None,
             if runtime.with_name(runtime.name + ".previous").exists():
                 raise
             if supervisor_pid(state) is not None:
-                request(Endpoint("127.0.0.1", 18812), "maintenance", {"enabled": False})
-            start(runtime, state)
+                try:
+                    request(Endpoint("127.0.0.1", PORT), "maintenance", {"enabled": False})
+                except Exception:
+                    pass
+            try:
+                start(runtime, state)
+            except Exception:
+                pass
             raise
 
 
@@ -429,7 +456,7 @@ def uninstall() -> bool:
         for path in (runtime, runtime.with_name(runtime.name + ".previous"), state / "profile"):
             if path.exists():
                 shutil.rmtree(path)
-        for name in ("runtime.log", "install.log", "process.json"):
+        for name in ("runtime.log", "runtime.log.1", "install.log", "process.json"):
             (state / name).unlink(missing_ok=True)
         return True
 
@@ -437,20 +464,19 @@ def uninstall() -> bool:
 def pack(destination: Path, *, include_plugins: bool = False) -> None:
     if not shutil.which("zstd"):
         raise BnkError("zstd is needed to create a runtime bundle", kind="runtime")
-    destination = destination.expanduser().resolve()
+    expanded = destination.expanduser()
+    destination = expanded.parent.resolve() / expanded.name if expanded.name else expanded.resolve()
     with lock(state_dir()):
         runtime = runtime_dir()
-        manifest = runtime / "runtime.json"
-        if not manifest.is_file():
-            raise BnkError("no local runtime installed", kind="runtime")
-        if destination.is_relative_to(runtime):
+        metadata = read_manifest(runtime, require_python=True)
+        if destination.is_relative_to(runtime.resolve()):
             raise ValueError("bundle destination must be outside the runtime directory")
-        if destination.exists():
+        if destination.exists() or destination.is_symlink():
             raise ValueError(f"destination already exists: {destination}")
-        metadata = json.loads(manifest.read_text())
+        plugins_list = validate_plugin_receipts(metadata.get("plugins", []))
         if not include_plugins:
             metadata["plugins"] = [
-                item for item in metadata.get("plugins", []) if item.get("name") == "knife_server"
+                item for item in plugins_list if item.get("name") == "knife_server"
             ]
         metadata.setdefault("arch", machine())
         packed_meta = (json.dumps(metadata, indent=2) + "\n").encode()
@@ -470,7 +496,14 @@ def pack(destination: Path, *, include_plugins: bool = False) -> None:
                         child.stdin.close()
                     if child.wait():
                         raise ValueError("bundle compression failed")
-                os.link(temporary, destination)
+                try:
+                    os.link(temporary, destination)
+                except OSError as error:
+                    if error.errno not in {errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS}:
+                        raise
+                    if destination.exists() or destination.is_symlink():
+                        raise FileExistsError(f"destination already exists: {destination}") from error
+                    temporary.replace(destination)
             finally:
                 temporary.unlink(missing_ok=True)
 
@@ -498,19 +531,19 @@ def _points_to(link_path: Path, target: Path) -> bool:
 def link() -> list[tuple[Path, Path]]:
     """Symlink ~/binaryninja and ~/.binaryninja to the managed runtime."""
     runtime, state = runtime_dir(), state_dir()
-    if not (runtime / "runtime.json").is_file():
-        raise BnkError("no local runtime; use bnk runtime install ARCHIVE", kind="runtime")
-    pairs = _standard_links(runtime, state)
-    for link_path, target in pairs:
-        if _points_to(link_path, target):
-            continue
-        if link_path.is_symlink() or link_path.exists():
-            raise BnkError(f"{link_path} already exists; move or remove it first", kind="runtime")
-    prepare_profile(runtime, state)
-    for link_path, target in pairs:
-        if not link_path.is_symlink():
-            link_path.symlink_to(target, target_is_directory=True)
-    return pairs
+    with lock(state):
+        read_manifest(runtime, require_python=True)
+        pairs = _standard_links(runtime, state)
+        for link_path, target in pairs:
+            if _points_to(link_path, target):
+                continue
+            if link_path.is_symlink() or link_path.exists():
+                raise BnkError(f"{link_path} already exists; move or remove it first", kind="runtime")
+        prepare_profile(runtime, state, preserve_log_level=True)
+        for link_path, target in pairs:
+            if not link_path.is_symlink():
+                link_path.symlink_to(target, target_is_directory=True)
+        return pairs
 
 
 def unlink() -> list[Path]:
@@ -526,7 +559,6 @@ def unlink() -> list[Path]:
 def sdk() -> Path:
     """Ensure the matching binaryninja-api checkout exists and return its path."""
     runtime = runtime_dir()
-    if not (runtime / "runtime.json").is_file():
-        raise BnkError("no local runtime; use bnk runtime install ARCHIVE", kind="runtime")
+    read_manifest(runtime)
     path, _ = ensure_sdk(runtime)
     return path

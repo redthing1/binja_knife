@@ -12,7 +12,7 @@ Use `bnk` to investigate binaries and improve their analysis. Named sessions ret
 | Surface | Commands | Purpose |
 | --- | --- | --- |
 | Sessions | `sessions`, `open`, `summary`, `close` | Retain, select, and inspect a workspace |
-| Reading | `find`, `inspect`, `code`, `refs`, `sections`, `segments` | Find anchors, follow evidence, and read IL |
+| Reading | `find`, `inspect`, `read`, `code`, `refs`, `sections`, `segments` | Find anchors, follow evidence, and read IL |
 | Changes | `edit`, `patch`, `save`, `export` | Annotate, change bytes, and persist work |
 | Python | `eval`, `exec`, `run` | Custom queries, related edits, and reusable passes |
 | Connection and setup | `status`, `version`, `runtime` | Inspect the endpoint and manage a local runtime |

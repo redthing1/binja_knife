@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import json
+import os
 import tarfile
 import zipfile
-from collections import deque
 from pathlib import Path
 from typing import Annotated, Never
 
@@ -63,14 +62,42 @@ def status() -> None:
         typer.echo(f"pid      {pid}")
 
 
+def _tail_lines(path: Path, count: int, chunk_size: int = 65536) -> str:
+    """Read the last `count` LF-delimited lines from `path` in fixed-size chunks from EOF."""
+    if count <= 0:
+        return ""
+    with path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        position = handle.tell()
+        if position == 0:
+            return ""
+        chunks: list[bytes] = []
+        newline_count = 0
+        # Need count + 1 newlines when the file ends with '\n' so all `count` trailing lines are complete.
+        needed = count + 1
+        while position > 0 and newline_count < needed:
+            step = min(chunk_size, position)
+            position -= step
+            handle.seek(position)
+            chunk = handle.read(step)
+            chunks.append(chunk)
+            newline_count += chunk.count(b"\n")
+        data = b"".join(reversed(chunks))
+    parts = data.split(b"\n")
+    if parts[-1] == b"":
+        raw_lines = [part + b"\n" for part in parts[:-1]]
+    else:
+        raw_lines = [part + b"\n" for part in parts[:-1]] + [parts[-1]]
+    return b"".join(raw_lines[-count:]).decode("utf-8", errors="replace")
+
+
 @app.command()
 def logs(
     lines: Annotated[int, typer.Option("--lines", "-n", min=1, help="Number of recent lines.")] = 80,
 ) -> None:
     """Show recent runtime output."""
     try:
-        with log_path().open(errors="replace") as handle:
-            typer.echo("".join(deque(handle, maxlen=lines)), nl=False)
+        typer.echo(_tail_lines(log_path(), lines), nl=False)
     except FileNotFoundError:
         typer.echo("No runtime log yet.")
     except OSError as error:
@@ -78,18 +105,19 @@ def logs(
 
 
 @app.command()
-def start() -> None:
+def start(
+    debug: Annotated[bool, typer.Option("--debug", help="Enable Binary Ninja debug logging.")] = False,
+) -> None:
     """Start the local runtime."""
-    from bnk.runtime.process import lock, start as start_runtime, supervisor_pid
+    from bnk.runtime.process import lock, read_manifest, start as start_runtime, supervisor_pid
     try:
         runtime, state = runtime_dir(), state_dir()
         with lock(state):
-            if not (runtime / "runtime.json").is_file():
-                raise BnkError("no local runtime; use bnk runtime install ARCHIVE", kind="runtime")
+            read_manifest(runtime, require_python=True)
             already = supervisor_pid(state) is not None
-            start_runtime(runtime, state)
+            start_runtime(runtime, state, debug=debug)
         typer.echo("Runtime is already running." if already else "Runtime started.")
-    except (BnkError, OSError) as error:
+    except (BnkError, OSError, ValueError) as error:
         _fail(error)
 
 
@@ -175,11 +203,12 @@ def plugins(context: typer.Context) -> None:
     if context.invoked_subcommand:
         return
     from bnk.runtime.plugins import health, running
-    from bnk.runtime.process import supervisor_pid
+    from bnk.runtime.process import read_manifest, supervisor_pid, validate_plugin_receipts
     try:
-        metadata = json.loads((runtime_dir() / "runtime.json").read_text())
+        metadata = read_manifest(runtime_dir(), require_plugins=True)
+        receipts = validate_plugin_receipts(metadata["plugins"], require_source=True, require_commit=True)
         loaded = health() if supervisor_pid(state_dir()) is not None else None
-        for item in metadata["plugins"]:
+        for item in receipts:
             state = "stopped"
             if loaded is not None:
                 state = "running" if running(item, loaded) else "failed or unrecognized"

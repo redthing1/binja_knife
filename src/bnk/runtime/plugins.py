@@ -15,6 +15,7 @@ from bnk.client import BnkError, request
 from bnk.endpoint import Endpoint
 from bnk.runtime.native import library_path
 from bnk.runtime.paths import cache_dir
+from bnk.runtime.process import PORT, read_manifest, validate_plugin_receipts
 
 SDK_REPO = "https://github.com/Vector35/binaryninja-api"
 
@@ -81,7 +82,8 @@ def _checkout(repo: str, ref: str, destination: Path) -> str:
 
 
 def ensure_sdk(runtime: Path) -> tuple[Path, str]:
-    revision = (runtime / "binaryninja/api_REVISION.txt").read_text().splitlines()[-1].strip()
+    lines = (runtime / "binaryninja/api_REVISION.txt").read_text().splitlines()
+    revision = lines[-1].strip() if lines else ""
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("invalid Binary Ninja API revision")
     root = cache_dir() / "binaryninja-api"
@@ -100,6 +102,7 @@ def _build_cmake(install: Path, sdk: Path, checkout: Path, work: Path) -> list[P
     install_root = work / "install"
     payload = install_root / "plugins"
     run(["cmake", "-S", str(checkout), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release",
+         "-DBUILD_TESTING=OFF",
          f"-DBN_API_PATH={sdk}", f"-DBN_INSTALL_DIR={install}",
          "-DBN_USER_PLUGINS_DIR=/plugins"])
     run(["cmake", "--build", str(build), "--parallel", str(min(os.cpu_count() or 2, 8))])
@@ -180,9 +183,6 @@ def prepare(runtime: Path, spec: PluginSpec, name: str, report=print) -> dict:
 
 
 def dependencies(runtime: Path, receipts: list[dict]) -> None:
-    site = runtime / "python/site-packages"
-    shutil.rmtree(site, ignore_errors=True)
-    site.mkdir(parents=True)
     requirements = []
     for item in receipts:
         if item["build"] != "python":
@@ -191,11 +191,22 @@ def dependencies(runtime: Path, receipts: list[dict]) -> None:
         path = runtime / "plugins" / item["name"] / "requirements.txt"
         if path.is_file() and item["name"] != "knife_server":
             requirements += ["-r", str(path)]
+    python_path: Path | None = None
     if requirements:
         if not shutil.which("uv"):
             raise BnkError("uv is needed to install Python plugin dependencies", kind="runtime")
-        metadata = json.loads((runtime / "runtime.json").read_text())
-        run(["uv", "pip", "install", "--python", str(runtime / metadata["python_binary"]),
+        metadata = read_manifest(runtime)
+        python_binary = metadata.get("python_binary")
+        if not isinstance(python_binary, str) or not python_binary or Path(python_binary).is_absolute():
+            raise ValueError("invalid runtime manifest")
+        python_path = (runtime / python_binary).resolve()
+        if not python_path.is_relative_to(runtime.resolve()) or not python_path.is_file():
+            raise ValueError("invalid runtime manifest")
+    site = runtime / "python/site-packages"
+    shutil.rmtree(site, ignore_errors=True)
+    site.mkdir(parents=True)
+    if requirements and python_path is not None:
+        run(["uv", "pip", "install", "--python", str(python_path),
              "--target", str(site), *requirements],
             env={**os.environ, "LD_LIBRARY_PATH": library_path(runtime)})
 
@@ -214,7 +225,7 @@ def provision(runtime: Path, manifest: Path | None, report=print) -> list[dict]:
     return receipts
 
 
-def health(port: int = 18812) -> dict[str, bool]:
+def health(port: int = PORT) -> dict[str, bool]:
     items = request(Endpoint("127.0.0.1", port), "plugins")["plugins"]
     return {Path(item["path"]).name: item["running"] for item in items}
 
@@ -226,7 +237,8 @@ def running(receipt: dict, loaded: dict[str, bool]) -> bool:
 
 
 def validate_plugins(runtime: Path, port: int) -> None:
-    receipts = json.loads((runtime / "runtime.json").read_text()).get("plugins", [])
+    metadata = read_manifest(runtime)
+    receipts = validate_plugin_receipts(metadata.get("plugins", []))
     until = time.monotonic() + 10
     while True:
         loaded = health(port)
